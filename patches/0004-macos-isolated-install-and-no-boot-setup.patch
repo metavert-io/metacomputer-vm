@@ -1,0 +1,1254 @@
+From: Metavert LLC <jon@metavert.io>
+Subject: [PATCH] macOS setup without NAT: create --isolated-install, setup --no-boot
+
+Lume's `create --os macos --unattended` installs with the VM's stored
+network device (NAT), host audio and the clipboard, then boots the VM
+twice on that network to finish setup. Two additions avoid both:
+- create --isolated-install: the macOS installer VM gets no network
+  device and shares nothing with the host. It refuses --unattended.
+- setup --no-boot: the offline patch only; the VM is never booted. The
+  setup admin's password comes from standard input
+  (--admin-password-stdin, not echoed at a terminal) or an owner-only
+  file (--admin-password-file), never the command line, the environment
+  or Lume's default. --overlay adds files to the Data volume (for
+  example the SSH host key, sshd settings and key lists), root-owned
+  with their modes. Nothing is written through a symbolic link on the
+  guest's volume. The VM must have booted once (macOS's first-boot
+  state).
+- The host can't keep file owners on the guest's volume: files written
+  there belong to "unknown", which macOS shows every user but root as
+  their own (any user could read /etc/kcpassword). Nothing in the guest
+  runs such a file as root by itself (launchd refuses the LaunchDaemon,
+  login hooks don't run), so --first-login-script PATH (required) writes
+  a script on this Mac, with the paths and owners in it, that the setup
+  tooling runs as root at the admin's first login. It sets the owners,
+  updates the Recovery user list and records the result in
+  /var/db/mcomp-vm/first-login.done. Folders that already existed keep
+  their owners; a script left at PATH by an earlier --no-boot keeps its
+  entries. The admin's Desktop, Documents and Downloads are left for
+  macOS to make: they're privacy-protected, so even root over SSH can't
+  give them an owner.
+Without these flags, create and setup behave as before.
+---
+ libs/lume/src/Commands/Create.swift           |  18 +-
+ libs/lume/src/Commands/Setup.swift            |  88 +++++
+ libs/lume/src/LumeController.swift            |  34 +-
+ .../Unattended/MacOSOfflineSetupPatcher.swift | 297 ++++++++++++++-
+ .../src/Unattended/SetupSecretInput.swift     | 140 +++++++
+ libs/lume/src/VM/DarwinVM.swift               |  17 +-
+ libs/lume/src/VM/VM.swift                     |   3 +
+ .../VMVirtualizationService.swift             |  31 +-
+ libs/lume/tests/MacOSNoBootSetupTests.swift   | 344 ++++++++++++++++++
+ 9 files changed, 933 insertions(+), 39 deletions(-)
+ create mode 100644 libs/lume/src/Unattended/SetupSecretInput.swift
+ create mode 100644 libs/lume/tests/MacOSNoBootSetupTests.swift
+
+diff --git a/libs/lume/src/Commands/Create.swift b/libs/lume/src/Commands/Create.swift
+index 7999c50..67a8af3 100644
+--- a/libs/lume/src/Commands/Create.swift
++++ b/libs/lume/src/Commands/Create.swift
+@@ -77,6 +77,11 @@ struct Create: AsyncParsableCommand {
+         help: "Network mode: 'nat' (default), 'bridged' (auto-select interface), or 'bridged:<interface>' (e.g. 'bridged:en0')")
+     var network: String = "nat"
+ 
++    @Flag(
++        name: .customLong("isolated-install"),
++        help: "macOS: run the installer with no network device and nothing shared with this Mac (no audio, clipboard or folder devices). Not with --unattended, whose setup boots the VM on its stored network; use 'setup --no-boot' after the first boot instead.")
++    var isolatedInstall: Bool = false
++
+     private var parsedNetworkMode: NetworkMode {
+         get throws {
+             guard let mode = NetworkMode.parse(network) else {
+@@ -92,6 +97,16 @@ struct Create: AsyncParsableCommand {
+     init() {
+     }
+ 
++    func validate() throws {
++        if isolatedInstall && os.lowercased() != "macos" {
++            throw ValidationError("--isolated-install is for macOS VMs")
++        }
++        if isolatedInstall && unattended != nil {
++            throw ValidationError(
++                "--unattended boots the VM on its stored network to finish setup, which --isolated-install avoids: create the VM, boot it once on the network you choose, then run 'setup --no-boot'.")
++        }
++    }
++
+     @MainActor
+     func run() async throws {
+         let diskSize = diskSize ?? Self.defaultDiskSize(for: os)
+@@ -143,7 +158,8 @@ struct Create: AsyncParsableCommand {
+             debugDir: debugDir,
+             noDisplay: unattendedConfig != nil ? true : noDisplay,  // Default to no-display for unattended
+             vncPort: vncPort,
+-            networkMode: parsedNetworkMode
++            networkMode: parsedNetworkMode,
++            isolatedInstall: isolatedInstall
+         )
+     }
+ 
+diff --git a/libs/lume/src/Commands/Setup.swift b/libs/lume/src/Commands/Setup.swift
+index da058ed..2c69438 100644
+--- a/libs/lume/src/Commands/Setup.swift
++++ b/libs/lume/src/Commands/Setup.swift
+@@ -10,6 +10,20 @@ struct Setup: AsyncParsableCommand {
+             the VM.
+ 
+             The VM must be stopped before setup can patch its disk.
++
++            With --no-boot, setup only patches the disk and never boots the VM, so
++            the VM never runs on its stored network. The setup admin, lume (uid
++            501), gets the password you give on standard input or in a file, never
++            Lume's default. Boot the VM once before, to its first setup screen, so
++            macOS makes its first-boot state.
++
++            Files written from this Mac belong to "unknown" in the VM, which macOS
++            shows every user but root as their own. --first-login-script PATH
++            writes a script here that gives each its owner (root, or lume in its
++            home) and updates the Recovery environment's user list. Run it as root
++            in the VM at its first login, before anything else (for example with
++            sudo over lume's SSH key from the overlay). It records the result in
++            /var/db/mcomp-vm/first-login.done.
+             """
+     )
+ 
+@@ -39,6 +53,34 @@ struct Setup: AsyncParsableCommand {
+         help: "Compatibility flag; offline setup verifies headlessly")
+     var noDisplay: Bool = false
+ 
++    @Flag(
++        name: .customLong("no-boot"),
++        help: "Only patch the stopped VM's disk on this Mac; never boot it. Needs --admin-password-stdin or --admin-password-file.")
++    var noBoot: Bool = false
++
++    @Flag(
++        name: .customLong("admin-password-stdin"),
++        help: "With --no-boot: read the setup admin's password from standard input (not echoed at a terminal).")
++    var adminPasswordStdin: Bool = false
++
++    @Option(
++        name: .customLong("admin-password-file"),
++        help: "With --no-boot: read the setup admin's password from this file, which must be yours and owner-only (0600 or 0400).",
++        completion: .file())
++    var adminPasswordFile: String?
++
++    @Option(
++        name: .customLong("first-login-script"),
++        help: "With --no-boot (required): write the script that fixes the owners of the files written here; run it as root in the VM at its first login.",
++        completion: .file())
++    var firstLoginScript: String?
++
++    @Option(
++        name: .customLong("overlay"),
++        help: "With --no-boot: a folder of files to add to the VM's Data volume at the same paths (e.g. private/etc/ssh/sshd_config.d/10-local.conf). They're installed owned by root, with their modes; homes (Users/) aren't allowed.",
++        completion: .directory)
++    var overlay: String?
++
+     @Flag(
+         name: .customLong("debug"),
+         help: "Compatibility flag; ignored by offline setup")
+@@ -52,8 +94,36 @@ struct Setup: AsyncParsableCommand {
+ 
+     init() {}
+ 
++    func validate() throws {
++        guard noBoot else {
++            if adminPasswordStdin || adminPasswordFile != nil || overlay != nil || firstLoginScript != nil {
++                throw ValidationError(
++                    "--admin-password-stdin, --admin-password-file, --overlay and --first-login-script need --no-boot.")
++            }
++            return
++        }
++        guard firstLoginScript?.isEmpty == false else {
++            throw ValidationError(
++                "--no-boot needs --first-login-script PATH: the files it writes need their owners set at the first login.")
++        }
++        guard adminPasswordStdin != (adminPasswordFile != nil) else {
++            throw ValidationError(
++                "--no-boot needs the setup admin's password from exactly one of --admin-password-stdin and --admin-password-file.")
++        }
++        if unattended != nil {
++            throw ValidationError("--unattended configures the verification boot, which --no-boot leaves out.")
++        }
++        if vncPort != 0 {
++            throw ValidationError("--vnc-port is for the verification boot, which --no-boot leaves out.")
++        }
++    }
++
+     @MainActor
+     func run() async throws {
++        if noBoot {
++            try runNoBoot()
++            return
++        }
+         let unattended = unattended ?? "tahoe"
+ 
+         let config: UnattendedConfig
+@@ -84,4 +154,22 @@ struct Setup: AsyncParsableCommand {
+             debugDir: debugDir
+         )
+     }
++
++    /// `setup --no-boot`: the offline patch only, with the caller's password and overlay.
++    @MainActor
++    private func runNoBoot() throws {
++        let raw = try adminPasswordFile.map(SetupSecretInput.readOwnerOnlyFile)
++            ?? SetupSecretInput.readStandardInput(prompt: "The setup admin's password (not shown): ")
++        let password = try SetupSecretInput.validatedAdminPassword(raw)
++        TelemetryClient.shared.record(event: TelemetryEvent.setup, properties: [
++            "mode": "no_boot"
++        ])
++        try LumeController().setupNoBoot(
++            name: name,
++            storage: storage,
++            adminPassword: password,
++            overlay: overlay.map { URL(fileURLWithPath: $0, isDirectory: true) },
++            firstLoginScript: URL(fileURLWithPath: firstLoginScript ?? "")
++        )
++    }
+ }
+diff --git a/libs/lume/src/LumeController.swift b/libs/lume/src/LumeController.swift
+index 8b38f93..48ef074 100644
+--- a/libs/lume/src/LumeController.swift
++++ b/libs/lume/src/LumeController.swift
+@@ -666,7 +666,8 @@ final class LumeController {
+         debugDir: String? = nil,
+         noDisplay: Bool = true,
+         vncPort: Int = 0,
+-        networkMode: NetworkMode = .nat
++        networkMode: NetworkMode = .nat,
++        isolatedInstall: Bool = false
+     ) async throws {
+         Logger.info(
+             "Creating VM",
+@@ -742,7 +743,8 @@ final class LumeController {
+                 noDisplay: noDisplay,
+                 vncPort: vncPort,
+                 vmDir: vmDir,
+-                networkMode: networkMode
++                networkMode: networkMode,
++                isolatedInstall: isolatedInstall
+             )
+ 
+             // Clear provisioning marker on success
+@@ -934,7 +936,8 @@ final class LumeController {
+         noDisplay: Bool = true,
+         vncPort: Int = 0,
+         vmDir: VMDirectory? = nil,
+-        networkMode: NetworkMode = .nat
++        networkMode: NetworkMode = .nat,
++        isolatedInstall: Bool = false
+     ) async throws {
+         Logger.info(
+             "Creating VM (internal)",
+@@ -953,6 +956,8 @@ final class LumeController {
+             networkMode: networkMode
+         )
+ 
++        vm.isolatedInstall = isolatedInstall
++
+         // Track the temp directory for cleanup on failure
+         let tempVMDir = vm.vmDirContext.dir
+ 
+@@ -1074,6 +1079,29 @@ final class LumeController {
+         }
+     }
+ 
++    /// `setup --no-boot`: patches a stopped macOS VM's disk offline and never
++    /// boots it. See MacOSOfflineSetupPatcher.NoBootOptions.
++    @MainActor
++    public func setupNoBoot(
++        name: String,
++        storage: String? = nil,
++        adminPassword: String,
++        overlay: URL?,
++        firstLoginScript: URL
++    ) throws {
++        let normalizedName = normalizeVMName(name: name)
++        let vm = try get(name: normalizedName, storage: storage)
++        guard vm.config.os.lowercased() == "macos" else {
++            throw VMError.unsupportedOS("Setup is only supported for macOS VMs, got: \(vm.config.os)")
++        }
++        let patcher = MacOSOfflineSetupPatcher(
++            noBoot: .init(adminPassword: adminPassword, overlay: overlay, firstLoginScript: firstLoginScript))
++        try patcher.patch(vm: vm)
++        Logger.info(
++            "Offline setup done; the VM was not booted. Run the first-login script as root at its first login",
++            metadata: ["name": normalizedName])
++    }
++
+     @MainActor
+     public func delete(name: String, storage: String? = nil) async throws {
+         let normalizedName = normalizeVMName(name: name)
+diff --git a/libs/lume/src/Unattended/MacOSOfflineSetupPatcher.swift b/libs/lume/src/Unattended/MacOSOfflineSetupPatcher.swift
+index 524c3e8..ba569e9 100644
+--- a/libs/lume/src/Unattended/MacOSOfflineSetupPatcher.swift
++++ b/libs/lume/src/Unattended/MacOSOfflineSetupPatcher.swift
+@@ -14,10 +14,101 @@ import Foundation
+ /// atomically-replaced files on the next boot even when their contents look correct.
+ @MainActor
+ final class MacOSOfflineSetupPatcher {
+-    private let fileManager: FileManager
++    /// `setup --no-boot`: the same offline patch, for a VM that is never booted
++    /// by setup (so never on its stored network). Compared with the stock patch:
++    /// - the setup admin's password is the caller's, never "lume";
++    /// - an overlay folder adds files to the Data volume (root-owned, modes kept;
++    ///   no symbolic links, no setuid or group/world-writable files, no homes);
++    /// - nothing is written through a symbolic link on the guest's volume, and
++    ///   folders that already exist keep their modes;
++    /// - the VM must have booted once (macOS's first-boot state must exist);
++    /// - it writes, on this Mac, a script that gives every file the patch wrote
++    ///   its owner (FirstLoginScript). The host mounts the volume with owners
++    ///   ignored, so those files belong to "unknown" (uid 99), which macOS shows
++    ///   every user but root as their own: any user could read the admin's
++    ///   autologin password in /etc/kcpassword. Nothing in the guest will run a
++    ///   file written this way as root (launchd refuses a LaunchDaemon that isn't
++    ///   root's, and macOS 27.2.1 ran no login hook at all), so the setup
++    ///   tooling runs the script as root at the admin's first login.
++    struct NoBootOptions {
++        let adminPassword: String
++        let overlay: URL?
++        /// Where to write the first-login script on this Mac.
++        let firstLoginScript: URL
++    }
++
++    /// The script `setup --no-boot` writes for the VM's first login. The paths
++    /// and owners are in the script itself, so it trusts nothing on the guest's
++    /// disk; it records its result in the VM at `done`.
++    enum FirstLoginScript {
++        static let done = "/private/var/db/mcomp-vm/first-login.done"
++
++        static func text(owners: [(owner: String, path: String)]) -> String {
++            func quoted(_ value: String) -> String {
++                "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
++            }
++            let lines = owners.map { "own \($0.owner) \(quoted($0.path))" }.joined(separator: "\n")
++            return """
++                #!/bin/sh
++                # mcomp-vm setup --no-boot: run this once, as root, in the VM at its first login (for
++                # example with sudo over the setup admin's SSH key), before anything else runs there.
++                # The offline patch wrote the files below from the host, where file owners aren't kept:
++                # they belong to "unknown" (uid 99), which macOS shows every user but root as their own.
++                # This gives each its owner, updates the Recovery environment's user list, and records
++                # the result in \(done).
++                set -u
++                PATH=/usr/bin:/bin:/usr/sbin:/sbin
++                export PATH
++                [ "$(id -u)" = 0 ] || { echo "run this as root" >&2; exit 1; }
++                failed=0
++                own() {
++                  [ "$(stat -f %u:%g "$2" 2>/dev/null)" = "$1" ] && return 0
++                  chown -h "$1" "$2" || failed=$((failed + 1))
++                }
++                \(lines)
++                if diskutil apfs updatePreboot / >/dev/null 2>&1; then preboot=updated; else preboot=failed; fi
++                if [ "$failed" -eq 0 ]; then owners=fixed; else owners="$failed failed"; fi
++                mkdir -p \(quoted((done as NSString).deletingLastPathComponent))
++                printf 'date: %s\\nowners: %s\\npreboot: %s\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$owners" "$preboot" > \(quoted(done))
++                cat \(quoted(done))
++                [ "$failed" -eq 0 ] && [ "$preboot" = updated ]
++
++                """
++        }
+ 
+-    init(fileManager: FileManager = .default) {
++        /// The entries of a script `text` wrote (its `own` lines).
++        static func owners(in script: String) -> [(owner: String, path: String)] {
++            script.split(separator: "\n").compactMap { line in
++                guard line.hasPrefix("own ") else { return nil }
++                let rest = line.dropFirst(4)
++                guard let space = rest.firstIndex(of: " ") else { return nil }
++                let owner = String(rest[..<space])
++                let quoted = rest[rest.index(after: space)...]
++                guard quoted.count >= 2, quoted.first == "'", quoted.last == "'",
++                      owner.allSatisfy({ $0.isNumber || $0 == ":" })
++                else { return nil }
++                let path = String(quoted.dropFirst().dropLast()).replacingOccurrences(of: "'\\''", with: "'")
++                return (owner, path)
++            }
++        }
++    }
++
++    /// The setup admin the patch creates or updates.
++    static let setupAdminName = "lume"
++    static let setupAdminUID = "501"
++    static let setupAdminGID = "20"
++
++    private let fileManager: FileManager
++    private let noBoot: NoBootOptions?
++    /// While a no-boot patch runs: the Data volume's root, for the symbolic-link
++    /// guard and the owners list.
++    private var guardedRoot: URL?
++    /// Guest paths the no-boot patch wrote, with their owners (uid:gid).
++    private var writtenOwners: [(owner: String, path: String)] = []
++
++    init(fileManager: FileManager = .default, noBoot: NoBootOptions? = nil) {
+         self.fileManager = fileManager
++        self.noBoot = noBoot
+     }
+ 
+     func patch(vm: VM) throws {
+@@ -110,11 +201,25 @@ final class MacOSOfflineSetupPatcher {
+ 
+     // MARK: - Guest Patching
+ 
++    /// Patches a mounted Data volume, or a folder laid out like one (tests).
++    func patchDataVolume(at mountPoint: URL) throws {
++        try patchMountedDataVolume(at: mountPoint)
++    }
++
+     private func patchMountedDataVolume(at mountPoint: URL) throws {
+-        let user = GuestUser(username: "lume", realName: "lume", password: "lume", uid: "501", gid: "20")
++        guardedRoot = noBoot == nil ? nil : mountPoint.standardizedFileURL
++        writtenOwners = []
++        defer { guardedRoot = nil }
++        let user = GuestUser(
++            username: Self.setupAdminName, realName: Self.setupAdminName,
++            password: noBoot?.adminPassword ?? "lume", uid: Self.setupAdminUID, gid: Self.setupAdminGID)
+ 
+         try ensureDirectoryExecutable(mountPoint.appendingPath("private/var/db/dslocal/nodes/Default"))
+         try ensureDirectoryExecutable(mountPoint.appendingPath("private/var/db/dslocal/nodes/Default/users"))
++        // After the line above: macOS leaves nodes/Default without its search bit.
++        if noBoot != nil {
++            try requireFirstBootState(mountPoint)
++        }
+ 
+         let userUUID = try createOrUpdateUser(user, mountPoint: mountPoint)
+         try addUserToGroups(user, uuid: userUUID, mountPoint: mountPoint)
+@@ -123,6 +228,155 @@ final class MacOSOfflineSetupPatcher {
+         try configureAutologin(user, mountPoint: mountPoint)
+         try enableSSH(mountPoint: mountPoint)
+         try configurePowerAndLockSettings(mountPoint: mountPoint)
++        if let noBoot {
++            if let overlay = noBoot.overlay {
++                try copyOverlay(from: overlay, to: mountPoint)
++            }
++            try writeFirstLoginScript(to: noBoot.firstLoginScript)
++        }
++    }
++
++    // MARK: - No-boot setup
++
++    private func requireFirstBootState(_ mountPoint: URL) throws {
++        let admin = mountPoint.appendingPath("private/var/db/dslocal/nodes/Default/groups/admin.plist")
++        guard fileManager.fileExists(atPath: admin.path) else {
++            throw UnattendedError.commandExecutionFailed(
++                "This VM hasn't booted yet, so macOS hasn't made its first-boot state (there's no admin group): boot it once, to its first setup screen, stop it, then run setup --no-boot again")
++        }
++    }
++
++    /// Copies the overlay folder's files into the Data volume at the same paths.
++    private func copyOverlay(from overlay: URL, to mountPoint: URL) throws {
++        let base = overlay.standardizedFileURL.path
++        var info = stat()
++        guard lstat(base, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
++            throw UnattendedError.commandExecutionFailed("The overlay \(base) isn't a folder")
++        }
++        guard let walker = fileManager.enumerator(atPath: base) else {
++            throw UnattendedError.commandExecutionFailed("Could not read the overlay \(base)")
++        }
++        var entries: [String] = []
++        for case let relative as String in walker {
++            entries.append(relative)
++        }
++        for relative in entries.sorted() {
++            try Self.checkOverlayPath(relative)
++            let source = base + "/" + relative
++            guard lstat(source, &info) == 0 else {
++                throw UnattendedError.commandExecutionFailed("Could not read the overlay entry \(relative)")
++            }
++            let destination = mountPoint.appendingPath(relative)
++            switch info.st_mode & S_IFMT {
++            case S_IFDIR:
++                try createDirectory(destination, mode: 0o755)
++            case S_IFREG:
++                let mode = Int(info.st_mode & 0o7777)
++                guard mode & 0o6000 == 0 else {
++                    throw UnattendedError.commandExecutionFailed(
++                        "The overlay file \(relative) is setuid or setgid")
++                }
++                guard mode & 0o022 == 0 else {
++                    throw UnattendedError.commandExecutionFailed(
++                        "The overlay file \(relative) is writable by group or others")
++                }
++                try writeData(try Data(contentsOf: URL(fileURLWithPath: source)), to: destination, mode: mode)
++                Logger.info("Overlay file written", metadata: ["path": relative])
++            default:
++                throw UnattendedError.commandExecutionFailed(
++                    "The overlay entry \(relative) isn't a file or a folder (symbolic links aren't allowed)")
++            }
++        }
++    }
++
++    /// An overlay path: plain names only, nothing in the users' homes.
++    static func checkOverlayPath(_ relative: String) throws {
++        let components = relative.split(separator: "/", omittingEmptySubsequences: false)
++        guard !relative.hasPrefix("/"),
++              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
++              !relative.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
++        else {
++            throw UnattendedError.commandExecutionFailed("The overlay has an entry with an unusable name")
++        }
++        guard components.first != "Users" else {
++            throw UnattendedError.commandExecutionFailed(
++                "The overlay entry \(relative) is in Users/: homes belong to their users, so add those files after the first login")
++        }
++    }
++
++    /// Writes the first-login script on this Mac (owner-only, never through a
++    /// symbolic link). A script already at that path, from an earlier no-boot
++    /// patch whose first login hasn't happened, keeps its entries: the folders
++    /// that patch made exist now and wouldn't be noted again.
++    private func writeFirstLoginScript(to url: URL) throws {
++        var earlier: [(owner: String, path: String)] = []
++        var info = stat()
++        if lstat(url.path, &info) == 0 {
++            guard (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid() else {
++                throw UnattendedError.commandExecutionFailed(
++                    "Refusing to write the first-login script over \(url.path): it isn't a regular file of yours")
++            }
++            earlier = FirstLoginScript.owners(in: (try? String(contentsOf: url, encoding: .utf8)) ?? "")
++        }
++        var seen = Swift.Set<String>()
++        var owners: [(owner: String, path: String)] = []
++        for entry in (earlier + writtenOwners).reversed() where seen.insert(entry.path).inserted {
++            owners.append(entry)
++        }
++        try Data(FirstLoginScript.text(owners: owners.reversed()).utf8).write(to: url, options: .atomic)
++        try setPermissions(url, 0o600)
++        Logger.info(
++            "First-login script written: run it as root in the VM at its first login, before anything else",
++            metadata: ["path": url.path, "files": "\(owners.count)"])
++    }
++
++    /// Notes a path the no-boot patch wrote, with the owner the first-login
++    /// script gives it: the setup admin in its home, root everywhere else.
++    private func recordOwner(of url: URL) {
++        guard let root = guardedRoot else { return }
++        let path = url.standardizedFileURL.path
++        guard path.hasPrefix(root.path + "/") else { return }
++        let relative = String(path.dropFirst(root.path.count + 1))
++        let home = "Users/\(Self.setupAdminName)"
++        let owner = relative == home || relative.hasPrefix(home + "/")
++            ? "\(Self.setupAdminUID):\(Self.setupAdminGID)" : "0:0"
++        writtenOwners.append((owner, "/" + relative))
++    }
++
++    /// In a no-boot patch: refuses `url` if it, or a folder on the way to it
++    /// from the volume's root, is a symbolic link (a guest's link could point
++    /// anywhere on this Mac). Returns the folders on the way that don't exist yet.
++    @discardableResult
++    private func checkNoSymbolicLinks(_ url: URL) throws -> [URL] {
++        guard let root = guardedRoot else { return [] }
++        let path = url.standardizedFileURL.path
++        guard path == root.path || path.hasPrefix(root.path + "/") else {
++            throw UnattendedError.commandExecutionFailed("Refusing to write outside the VM's volume: \(path)")
++        }
++        var current = root
++        var missing: [URL] = []
++        var info = stat()
++        for component in path.dropFirst(root.path.count).split(separator: "/") {
++            current.appendPathComponent(String(component))
++            if !missing.isEmpty || lstat(current.path, &info) != 0 {
++                missing.append(current)
++                continue
++            }
++            if (info.st_mode & S_IFMT) == S_IFLNK {
++                throw UnattendedError.commandExecutionFailed(
++                    "Refusing to write through the symbolic link /\(current.path.dropFirst(root.path.count + 1))")
++            }
++        }
++        return missing
++    }
++
++    /// Creates an empty file unless it exists (stock behaviour), noting it.
++    private func createEmptyFileIfMissing(_ url: URL) throws {
++        try checkNoSymbolicLinks(url)
++        if !fileManager.fileExists(atPath: url.path) {
++            fileManager.createFile(atPath: url.path, contents: Data())
++        }
++        recordOwner(of: url)
+     }
+ 
+     private struct GuestUser {
+@@ -215,13 +469,11 @@ final class MacOSOfflineSetupPatcher {
+ 
+     private func createHomeAndUserPreferences(_ user: GuestUser, mountPoint: URL) throws {
+         let home = mountPoint.appendingPath(user.homeDirectory.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+-        for relativePath in [
+-            "Library/Preferences",
+-            "Library/Preferences/ByHost",
+-            "Desktop",
+-            "Documents",
+-            "Downloads"
+-        ] {
++        // No-boot leaves Desktop, Documents and Downloads to macOS: they're
++        // privacy-protected, so not even root over SSH could give them their
++        // owner afterwards.
++        let protectedFolders = noBoot == nil ? ["Desktop", "Documents", "Downloads"] : []
++        for relativePath in ["Library/Preferences", "Library/Preferences/ByHost"] + protectedFolders {
+             try createDirectory(home.appendingPath(relativePath), mode: 0o755)
+         }
+         try setPermissions(home, 0o755)
+@@ -250,9 +502,7 @@ final class MacOSOfflineSetupPatcher {
+     private func markSetupAssistantComplete(_ user: GuestUser, mountPoint: URL) throws {
+         let marker = mountPoint.appendingPath("private/var/db/.AppleSetupDone")
+         try createDirectory(marker.deletingLastPathComponent(), mode: 0o755)
+-        if !fileManager.fileExists(atPath: marker.path) {
+-            fileManager.createFile(atPath: marker.path, contents: Data())
+-        }
++        try createEmptyFileIfMissing(marker)
+         try setPermissions(marker, 0o644)
+ 
+         let setupPreferences: [String: Any] = [
+@@ -312,9 +562,7 @@ final class MacOSOfflineSetupPatcher {
+         try createDirectory(launchdStateDir, mode: 0o755)
+ 
+         let migratedMarker = launchdStateDir.appendingPathComponent("disabled.migrated")
+-        if !fileManager.fileExists(atPath: migratedMarker.path) {
+-            fileManager.createFile(atPath: migratedMarker.path, contents: Data())
+-        }
++        try createEmptyFileIfMissing(migratedMarker)
+         try setPermissions(migratedMarker, 0o644)
+ 
+         var disabled = try readPlistIfPresent(disabledPlist)
+@@ -487,6 +735,7 @@ final class MacOSOfflineSetupPatcher {
+         preserveExisting: Bool = false
+     ) throws {
+         try createDirectory(url.deletingLastPathComponent(), mode: 0o755)
++        try checkNoSymbolicLinks(url)
+         let exists = fileManager.fileExists(atPath: url.path)
+         if exists {
+             try setPermissions(url, mode | 0o200)
+@@ -502,15 +751,29 @@ final class MacOSOfflineSetupPatcher {
+         }
+ 
+         try setPermissions(url, mode)
++        // Every file, new or not (an earlier patch may have made it).
++        recordOwner(of: url)
+     }
+ 
+     private func createDirectory(_ url: URL, mode: Int) throws {
++        guard guardedRoot != nil else {
++            try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
++            try setPermissions(url, mode)
++            return
++        }
++        // No-boot: folders that exist keep their modes and owners; new ones
++        // are noted.
++        let missing = try checkNoSymbolicLinks(url)
+         try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+-        try setPermissions(url, mode)
++        for folder in missing {
++            try setPermissions(folder, folder == url.standardizedFileURL ? mode : 0o755)
++            recordOwner(of: folder)
++        }
+     }
+ 
+     private func ensureDirectoryExecutable(_ url: URL) throws {
+         guard fileManager.fileExists(atPath: url.path) else { return }
++        try checkNoSymbolicLinks(url)
+         let current = permissions(of: url) ?? 0o700
+         try setPermissions(url, current | 0o100)
+     }
+diff --git a/libs/lume/src/Unattended/SetupSecretInput.swift b/libs/lume/src/Unattended/SetupSecretInput.swift
+new file mode 100644
+index 0000000..a322d05
+--- /dev/null
++++ b/libs/lume/src/Unattended/SetupSecretInput.swift
+@@ -0,0 +1,140 @@
++import Darwin
++import Foundation
++
++enum SetupSecretInputError: LocalizedError {
++    case unreadable(String)
++    case unsafeFile(String)
++    case tooLong
++    case empty
++    case weakPassword(String)
++
++    var errorDescription: String? {
++        switch self {
++        case .unreadable(let what):
++            return "Could not read \(what)."
++        case .unsafeFile(let reason):
++            return "Refusing the password file: \(reason)."
++        case .tooLong:
++            return "The input is too long."
++        case .empty:
++            return "Nothing was given."
++        case .weakPassword(let reason):
++            return "The setup admin's password \(reason)."
++        }
++    }
++}
++
++/// Reads a secret from standard input or an owner-only file, never from the
++/// command line or the environment (both visible to other processes), and
++/// never echoes or logs it.
++enum SetupSecretInput {
++    /// Longest input accepted, in bytes.
++    static let maxBytes = 4096
++
++    /// Standard input: everything up to its end, or one line at a terminal,
++    /// where echo is off while it reads and `prompt` goes to standard error.
++    static func readStandardInput(prompt: String? = nil) throws -> String {
++        let isTerminal = isatty(STDIN_FILENO) == 1
++        var saved = termios()
++        var restore = false
++        if isTerminal, tcgetattr(STDIN_FILENO, &saved) == 0 {
++            var quiet = saved
++            quiet.c_lflag &= ~tcflag_t(ECHO)
++            // TCSANOW, not TCSAFLUSH: keep what was typed ahead.
++            restore = tcsetattr(STDIN_FILENO, TCSANOW, &quiet) == 0
++            if let prompt {
++                FileHandle.standardError.write(Data(prompt.utf8))
++            }
++        }
++        defer {
++            if restore {
++                var original = saved
++                tcsetattr(STDIN_FILENO, TCSANOW, &original)
++                FileHandle.standardError.write(Data("\n".utf8))
++            }
++        }
++        var bytes: [UInt8] = []
++        var byte: UInt8 = 0
++        while true {
++            let n = read(STDIN_FILENO, &byte, 1)
++            if n < 0 {
++                if errno == EINTR { continue }
++                throw SetupSecretInputError.unreadable("standard input")
++            }
++            if n == 0 { break }
++            // At a terminal one line is the whole input.
++            if isTerminal && byte == UInt8(ascii: "\n") { break }
++            bytes.append(byte)
++            guard bytes.count <= maxBytes else { throw SetupSecretInputError.tooLong }
++        }
++        return try decode(bytes)
++    }
++
++    /// The whole of a file that belongs to this user and that only this user
++    /// can read (mode 0600 or 0400), not through a symbolic link.
++    static func readOwnerOnlyFile(_ path: String) throws -> String {
++        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
++        guard fd >= 0 else {
++            if errno == ELOOP { throw SetupSecretInputError.unsafeFile("it is a symbolic link") }
++            throw SetupSecretInputError.unreadable(path)
++        }
++        defer { close(fd) }
++        var info = stat()
++        guard fstat(fd, &info) == 0 else { throw SetupSecretInputError.unreadable(path) }
++        guard (info.st_mode & S_IFMT) == S_IFREG else {
++            throw SetupSecretInputError.unsafeFile("it isn't a regular file")
++        }
++        guard info.st_uid == getuid() else {
++            throw SetupSecretInputError.unsafeFile("it belongs to another user")
++        }
++        guard (info.st_mode & 0o077) == 0 else {
++            throw SetupSecretInputError.unsafeFile(
++                "others can read or change it (make it 0600: chmod 600 FILE)")
++        }
++        guard info.st_size <= off_t(maxBytes) else { throw SetupSecretInputError.tooLong }
++        var bytes = [UInt8](repeating: 0, count: Int(info.st_size))
++        var offset = 0
++        while offset < bytes.count {
++            let n = bytes.withUnsafeMutableBytes { buffer in
++                read(fd, buffer.baseAddress! + offset, buffer.count - offset)
++            }
++            if n < 0 && errno == EINTR { continue }
++            guard n > 0 else { break }
++            offset += n
++        }
++        return try decode(Array(bytes.prefix(offset)))
++    }
++
++    /// UTF-8 text without its line ending (one trailing "\n" or "\r\n").
++    static func decode(_ bytes: [UInt8]) throws -> String {
++        guard var text = String(bytes: bytes, encoding: .utf8) else {
++            throw SetupSecretInputError.unreadable("the input as UTF-8 text")
++        }
++        if text.hasSuffix("\r\n") {
++            text.removeLast(1)  // "\r\n" is one Character
++        } else if text.hasSuffix("\n") {
++            text.removeLast()
++        }
++        guard !text.isEmpty else { throw SetupSecretInputError.empty }
++        return text
++    }
++
++    /// Checks a password for the setup admin: 12 to 128 characters, no control
++    /// characters, never Lume's well-known default. The error never repeats it.
++    static func validatedAdminPassword(_ password: String) throws -> String {
++        guard password.count >= 12 else {
++            throw SetupSecretInputError.weakPassword("needs at least 12 characters")
++        }
++        guard password.count <= 128 else {
++            throw SetupSecretInputError.weakPassword("can have at most 128 characters")
++        }
++        guard !password.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
++        else {
++            throw SetupSecretInputError.weakPassword("can't contain control characters or line breaks")
++        }
++        guard password != "lume" else {
++            throw SetupSecretInputError.weakPassword("can't be Lume's default")
++        }
++        return password
++    }
++}
+diff --git a/libs/lume/src/VM/DarwinVM.swift b/libs/lume/src/VM/DarwinVM.swift
+index 2d00951..6c2488b 100644
+--- a/libs/lume/src/VM/DarwinVM.swift
++++ b/libs/lume/src/VM/DarwinVM.swift
+@@ -66,13 +66,18 @@ final class DarwinVM: VM {
+             )
+         )
+ 
+-        let service: any VMVirtualizationService = try virtualizationServiceFactory(
+-            try createVMVirtualizationServiceContext(
+-                cpuCount: finalCpuCount,
+-                memorySize: finalMemorySize,
+-                display: display
+-            )
++        var installContext = try createVMVirtualizationServiceContext(
++            cpuCount: finalCpuCount,
++            memorySize: finalMemorySize,
++            display: display
+         )
++        if isolatedInstall {
++            // The installer needs neither: the restore image is read on the host.
++            installContext.noNetwork = true
++            installContext.hostSharing = .none
++            Logger.info("macOS install: no network device, nothing shared with the host")
++        }
++        let service: any VMVirtualizationService = try virtualizationServiceFactory(installContext)
+         guard let darwinService = service as? DarwinVirtualizationService else {
+             throw VMError.internalError("Installation requires DarwinVirtualizationService")
+         }
+diff --git a/libs/lume/src/VM/VM.swift b/libs/lume/src/VM/VM.swift
+index 3d97710..9b23063 100644
+--- a/libs/lume/src/VM/VM.swift
++++ b/libs/lume/src/VM/VM.swift
+@@ -61,6 +61,9 @@ class VM {
+ 
+     var vmDirContext: VMDirContext
+     var telemetryTransport: TelemetryTransport?
++    /// macOS install only (`create --isolated-install`): the installer VM gets
++    /// no network device and shares nothing with the host.
++    var isolatedInstall = false
+ 
+     @MainActor
+     private var virtualizationService: VMVirtualizationService?
+diff --git a/libs/lume/src/Virtualization/VMVirtualizationService.swift b/libs/lume/src/Virtualization/VMVirtualizationService.swift
+index d593712..8192d16 100644
+--- a/libs/lume/src/Virtualization/VMVirtualizationService.swift
++++ b/libs/lume/src/Virtualization/VMVirtualizationService.swift
+@@ -21,6 +21,9 @@ struct VMVirtualizationServiceContext {
+     var socketDevice: Bool = false
+     /// Host resources shared with the guest (clipboard, audio, Rosetta, live folders). All by default.
+     var hostSharing: HostSharing = .all
++    /// No network device at all (`create --isolated-install` runs the macOS
++    /// installer this way).
++    var noNetwork: Bool = false
+ }
+ 
+ /// Host resources a VM is connected to. Lume shares all of them by default;
+@@ -409,6 +412,20 @@ class BaseVirtualizationService: VMVirtualizationService {
+         return network
+     }
+ 
++    /// The VM's network devices: one, in the context's network mode, or none
++    /// when the context says `noNetwork`.
++    static func networkDevices(
++        for config: VMVirtualizationServiceContext
++    ) throws -> [VZNetworkDeviceConfiguration] {
++        guard !config.noNetwork else { return [] }
++        return [
++            try createNetworkDeviceConfiguration(
++                macAddress: config.macAddress,
++                networkMode: config.networkMode
++            )
++        ]
++    }
++
+     static func createDirectorySharingDevices(
+         sharedDirectories: [SharedDirectory]?,
+         withLiveUpdatePlaceholder: Bool = false
+@@ -533,12 +550,7 @@ final class DarwinVirtualizationService: BaseVirtualizationService {
+             }
+         }
+         vzConfig.storageDevices = storageDevices
+-        vzConfig.networkDevices = [
+-            try createNetworkDeviceConfiguration(
+-                macAddress: config.macAddress,
+-                networkMode: config.networkMode
+-            )
+-        ]
++        vzConfig.networkDevices = try networkDevices(for: config)
+         vzConfig.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
+         vzConfig.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+         if config.socketDevice {
+@@ -754,12 +766,7 @@ final class LinuxVirtualizationService: BaseVirtualizationService {
+             }
+         }
+         vzConfig.storageDevices = storageDevices
+-        vzConfig.networkDevices = [
+-            try createNetworkDeviceConfiguration(
+-                macAddress: config.macAddress,
+-                networkMode: config.networkMode
+-            )
+-        ]
++        vzConfig.networkDevices = try networkDevices(for: config)
+         vzConfig.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
+         vzConfig.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+         if config.socketDevice {
+diff --git a/libs/lume/tests/MacOSNoBootSetupTests.swift b/libs/lume/tests/MacOSNoBootSetupTests.swift
+new file mode 100644
+index 0000000..37ac48e
+--- /dev/null
++++ b/libs/lume/tests/MacOSNoBootSetupTests.swift
+@@ -0,0 +1,344 @@
++import Darwin
++import Foundation
++import Testing
++import Virtualization
++
++@testable import lume
++
++/// A folder laid out like a macOS Data volume after its first boot, in a
++/// temporary directory (no disk image is attached).
++@MainActor
++private struct FakeDataVolume {
++    let root: URL
++
++    /// `defaultLocked`: nodes/Default without its search bit (drw-------), as macOS leaves it.
++    init(defaultLocked: Bool = false) throws {
++        root = FileManager.default.temporaryDirectory
++            .appendingPathComponent("mcomp-vm-nobootsetup-\(UUID().uuidString)", isDirectory: true)
++        let groups = root.appendingPathComponent("private/var/db/dslocal/nodes/Default/groups")
++        try FileManager.default.createDirectory(at: groups, withIntermediateDirectories: true)
++        try FileManager.default.createDirectory(
++            at: root.appendingPathComponent("private/var/db/dslocal/nodes/Default/users"),
++            withIntermediateDirectories: true)
++        for name in ["admin", "staff"] {
++            let data = try PropertyListSerialization.data(
++                fromPropertyList: ["name": [name], "users": ["root"]], format: .binary, options: 0)
++            try data.write(to: groups.appendingPathComponent("\(name).plist"))
++        }
++        // System folders every Data volume has.
++        for folder in ["Library/LaunchDaemons", "Library/Preferences", "private/etc/ssh", "Users"] {
++            try FileManager.default.createDirectory(
++                at: root.appendingPathComponent(folder), withIntermediateDirectories: true)
++        }
++        if defaultLocked {
++            chmod(root.appendingPathComponent("private/var/db/dslocal/nodes/Default").path, 0o600)
++        }
++    }
++
++    func url(_ relative: String) -> URL { root.appendingPathComponent(relative) }
++
++    func mode(_ relative: String) -> Int {
++        var info = stat()
++        return lstat(url(relative).path, &info) == 0 ? Int(info.st_mode & 0o7777) : -1
++    }
++
++    func plist(_ relative: String) throws -> [String: Any] {
++        let data = try Data(contentsOf: url(relative))
++        return try #require(
++            try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
++    }
++
++    func remove() {
++        chmod(root.appendingPathComponent("private/var/db/dslocal/nodes/Default").path, 0o700)
++        try? FileManager.default.removeItem(at: root)
++    }
++}
++
++/// The plaintext of a kcpassword file (XOR with macOS's fixed key, up to the first NUL).
++private func decodeKCPassword(_ data: Data) -> String {
++    let key: [UInt8] = [0x7d, 0x89, 0x52, 0x23, 0xd2, 0xbc, 0xdd, 0xea, 0xa3, 0xb9, 0x1f]
++    let plain = data.enumerated().map { $0.element ^ key[$0.offset % key.count] }
++    return String(decoding: plain.prefix { $0 != 0 }, as: UTF8.self)
++}
++
++private func scriptURL() -> URL {
++    FileManager.default.temporaryDirectory.appendingPathComponent("mcomp-vm-first-login-\(UUID().uuidString).sh")
++}
++
++private func noBoot(_ password: String, overlay: URL? = nil, script: URL) -> MacOSOfflineSetupPatcher.NoBootOptions {
++    .init(adminPassword: password, overlay: overlay, firstLoginScript: script)
++}
++
++private func makeOverlay(_ files: [String: (String, Int)]) throws -> URL {
++    let base = FileManager.default.temporaryDirectory
++        .appendingPathComponent("mcomp-vm-overlay-\(UUID().uuidString)", isDirectory: true)
++    for (relative, (content, mode)) in files {
++        let url = base.appendingPathComponent(relative)
++        try FileManager.default.createDirectory(
++            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
++        try Data(content.utf8).write(to: url)
++        chmod(url.path, mode_t(mode))
++    }
++    return base
++}
++
++@MainActor
++@Suite("setup --no-boot: offline setup that never boots the VM")
++struct MacOSNoBootSetupTests {
++    static let password = "plum-river-oak-42"  // gitleaks:allow (a made-up test password)
++
++    @Test("setup --no-boot needs exactly one password source and no boot options")
++    func commandLine() throws {
++        let ok = try #require(
++            try Lume.parseAsRoot([
++                "setup", "vm", "--no-boot", "--admin-password-stdin", "--first-login-script", "/tmp/s.sh",
++            ]) as? Setup)
++        #expect(ok.noBoot && ok.adminPasswordStdin && ok.firstLoginScript == "/tmp/s.sh")
++        let file = try #require(
++            try Lume.parseAsRoot([
++                "setup", "vm", "--no-boot", "--admin-password-file", "/tmp/pw", "--overlay", "/tmp/o",
++                "--first-login-script", "/tmp/s.sh",
++            ]) as? Setup)
++        #expect(file.adminPasswordFile == "/tmp/pw" && file.overlay == "/tmp/o")
++        let script = ["--first-login-script", "/tmp/s.sh"]
++        for bad in [
++            ["setup", "vm", "--no-boot"] + script,
++            ["setup", "vm", "--no-boot", "--admin-password-stdin"],
++            ["setup", "vm", "--no-boot", "--admin-password-stdin", "--admin-password-file", "/tmp/pw"] + script,
++            ["setup", "vm", "--admin-password-stdin"],
++            ["setup", "vm", "--overlay", "/tmp/o"],
++            ["setup", "vm"] + script,
++            ["setup", "vm", "--no-boot", "--admin-password-stdin", "--unattended", "tahoe"] + script,
++            ["setup", "vm", "--no-boot", "--admin-password-stdin", "--vnc-port", "5901"] + script,
++        ] {
++            #expect(throws: Error.self) { _ = try Lume.parseAsRoot(bad) }
++        }
++        // Stock setup is unchanged.
++        let stock = try #require(try Lume.parseAsRoot(["setup", "vm"]) as? Setup)
++        #expect(!stock.noBoot)
++    }
++
++    @Test("create --isolated-install is for macOS and can't be combined with --unattended")
++    func isolatedInstallCommandLine() throws {
++        let ok = try #require(try Lume.parseAsRoot(["create", "vm", "--isolated-install"]) as? Create)
++        #expect(ok.isolatedInstall)
++        let stock = try #require(try Lume.parseAsRoot(["create", "vm"]) as? Create)
++        #expect(!stock.isolatedInstall)
++        #expect(throws: Error.self) {
++            _ = try Lume.parseAsRoot(["create", "vm", "--isolated-install", "--unattended", "tahoe"])
++        }
++        #expect(throws: Error.self) {
++            _ = try Lume.parseAsRoot(["create", "vm", "--os", "linux", "--isolated-install"])
++        }
++    }
++
++    @Test("an isolated install context has no network device")
++    func noNetworkDevice() throws {
++        func context(noNetwork: Bool) -> VMVirtualizationServiceContext {
++            var context = VMVirtualizationServiceContext(
++                cpuCount: 2, memorySize: 4 << 30, display: "1024x768", sharedDirectories: nil, mount: nil,
++                hardwareModel: nil, machineIdentifier: nil, macAddress: "72:4a:d7:3e:62:5f",
++                diskPath: Path("/tmp/none.img"), nvramPath: Path("/tmp/none.nvram"), recoveryMode: false,
++                usbMassStoragePaths: nil, additionalDiskPaths: nil, networkMode: .nat)
++            context.noNetwork = noNetwork
++            return context
++        }
++        #expect(try BaseVirtualizationService.networkDevices(for: context(noNetwork: true)).isEmpty)
++        #expect(try BaseVirtualizationService.networkDevices(for: context(noNetwork: false)).count == 1)
++    }
++
++    @Test("the admin password comes from an owner-only file, never a readable one or a link")
++    func passwordFile() throws {
++        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mcomp-vm-pw-\(UUID().uuidString)")
++        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
++        defer { try? FileManager.default.removeItem(at: dir) }
++        let file = dir.appendingPathComponent("pw")
++        try Data((Self.password + "\n").utf8).write(to: file)
++        chmod(file.path, 0o600)
++        #expect(try SetupSecretInput.readOwnerOnlyFile(file.path) == Self.password)
++        chmod(file.path, 0o644)
++        #expect(throws: SetupSecretInputError.self) { _ = try SetupSecretInput.readOwnerOnlyFile(file.path) }
++        chmod(file.path, 0o400)
++        #expect(try SetupSecretInput.readOwnerOnlyFile(file.path) == Self.password)
++        let link = dir.appendingPathComponent("link")
++        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
++        #expect(throws: SetupSecretInputError.self) { _ = try SetupSecretInput.readOwnerOnlyFile(link.path) }
++    }
++
++    @Test("admin passwords: long enough, no control characters, never Lume's default; errors don't repeat them")
++    func passwordRules() throws {
++        #expect(try SetupSecretInput.validatedAdminPassword(Self.password) == Self.password)
++        for bad in ["lume", "short-1", String(repeating: "a", count: 129), "line\nbreak-12345"] {
++            do {
++                _ = try SetupSecretInput.validatedAdminPassword(bad)
++                Issue.record("accepted a bad password")
++            } catch {
++                #expect(!error.localizedDescription.contains(bad))
++            }
++        }
++        #expect(try SetupSecretInput.decode(Array("abc\r\n".utf8)) == "abc")
++        #expect(throws: SetupSecretInputError.self) { _ = try SetupSecretInput.decode(Array("\n".utf8)) }
++    }
++
++    @Test("the no-boot patch uses the given password, adds the overlay, and leaves the first-boot job")
++    func patchesTheVolume() throws {
++        let volume = try FakeDataVolume(defaultLocked: true)
++        defer { volume.remove() }
++        let overlay = try makeOverlay([
++            "private/etc/ssh/ssh_host_ed25519_key": ("host key", 0o600),
++            "private/etc/ssh/sshd_config.d/10-mcomp.conf": ("AuthorizedKeysFile /etc/ssh/mcomp-keys/%u\n", 0o644),
++            "private/etc/ssh/mcomp-keys/lume": ("ssh-ed25519 AAAA test\n", 0o644),
++        ])
++        defer { try? FileManager.default.removeItem(at: overlay) }
++
++        let script = scriptURL()
++        defer { try? FileManager.default.removeItem(at: script) }
++        try MacOSOfflineSetupPatcher(noBoot: noBoot(Self.password, overlay: overlay, script: script))
++            .patchDataVolume(at: volume.root)
++
++        let user = try volume.plist("private/var/db/dslocal/nodes/Default/users/lume.plist")
++        #expect((user["name"] as? [String]) == ["lume"])
++        #expect((user["uid"] as? [String]) == ["501"])
++        #expect(volume.mode("private/var/db/dslocal/nodes/Default/users/lume.plist") == 0o600)
++        let admin = try volume.plist("private/var/db/dslocal/nodes/Default/groups/admin.plist")
++        #expect((admin["users"] as? [String])?.contains("lume") == true)
++        #expect(decodeKCPassword(try Data(contentsOf: volume.url("private/etc/kcpassword"))) == Self.password)
++
++        #expect(try String(contentsOf: volume.url("private/etc/ssh/mcomp-keys/lume"), encoding: .utf8)
++            == "ssh-ed25519 AAAA test\n")
++        #expect(volume.mode("private/etc/ssh/ssh_host_ed25519_key") == 0o600)
++        #expect(volume.mode("private/etc/ssh/sshd_config.d/10-mcomp.conf") == 0o644)
++
++        // Nothing for launchd on the guest: the owners are set by the first-login script on this Mac.
++        #expect(try FileManager.default.contentsOfDirectory(atPath: volume.url("Library/LaunchDaemons").path).isEmpty)
++        var info = stat()
++        #expect(lstat(script.path, &info) == 0 && (info.st_mode & 0o777) == 0o600)
++        let text = try String(contentsOf: script, encoding: .utf8)
++        #expect(text.hasPrefix("#!/bin/sh\n"))
++        #expect(text.contains("chown -h \"$1\" \"$2\""))
++        #expect(text.contains("diskutil apfs updatePreboot /"))
++        #expect(text.contains(MacOSOfflineSetupPatcher.FirstLoginScript.done))
++        #expect(!text.contains(Self.password))
++        let home = "/Users/\(MacOSOfflineSetupPatcher.setupAdminName)"
++        for expected in [
++            "own 0:0 '/private/etc/kcpassword'",
++            "own 0:0 '/private/var/db/dslocal/nodes/Default/users/lume.plist'",
++            "own 0:0 '/private/var/db/.AppleSetupDone'",
++            "own 0:0 '/private/etc/ssh/ssh_host_ed25519_key'",
++            "own 0:0 '/private/etc/ssh/mcomp-keys/lume'",
++            "own 0:0 '/private/etc/ssh/mcomp-keys'",
++            "own 501:20 '\(home)'",
++            "own 501:20 '\(home)/Library/Preferences/com.apple.SetupAssistant.plist'",
++        ] {
++            #expect(text.contains(expected + "\n"), "script lacks \(expected)")
++        }
++        // macOS makes the privacy-protected home folders itself.
++        #expect(!FileManager.default.fileExists(atPath: volume.url("Users/lume/Desktop").path))
++        #expect(text.contains("[ \"$(stat -f %u:%g \"$2\" 2>/dev/null)\" = \"$1\" ] && return 0"))
++        // Folders that already existed keep their owner.
++        #expect(!text.contains("'/private/var/db/dslocal/nodes/Default'\n"))
++        #expect(!text.contains("'/private/var/db/dslocal/nodes/Default/groups'\n"))
++        #expect(!text.contains("'/private/etc'\n"))
++        // It's a valid shell script.
++        let check = Process()
++        check.executableURL = URL(fileURLWithPath: "/bin/sh")
++        check.arguments = ["-n", script.path]
++        try check.run()
++        check.waitUntilExit()
++        #expect(check.terminationStatus == 0)
++    }
++
++    @Test("the first-login script quotes paths for the shell, and reads its own entries back")
++    func scriptQuoting() {
++        let entries = [("0:0", "/private/etc/it's here"), ("501:20", "/Users/x/a b")]
++        let text = MacOSOfflineSetupPatcher.FirstLoginScript.text(owners: entries)
++        #expect(text.contains("own 0:0 '/private/etc/it'\\''s here'\n"))
++        let back = MacOSOfflineSetupPatcher.FirstLoginScript.owners(in: text)
++        #expect(back.map(\.owner) == ["0:0", "501:20"])
++        #expect(back.map(\.path) == ["/private/etc/it's here", "/Users/x/a b"])
++    }
++
++    @Test("a second no-boot patch still lists the files the first one wrote")
++    func repatchKeepsOwners() throws {
++        let volume = try FakeDataVolume()
++        defer { volume.remove() }
++        let script = scriptURL()
++        defer { try? FileManager.default.removeItem(at: script) }
++        try MacOSOfflineSetupPatcher(noBoot: noBoot(Self.password, script: script)).patchDataVolume(at: volume.root)
++        try MacOSOfflineSetupPatcher(noBoot: noBoot(Self.password + "x", script: script)).patchDataVolume(at: volume.root)
++        let text = try String(contentsOf: script, encoding: .utf8)
++        #expect(text.contains("own 0:0 '/private/etc/kcpassword'\n"))
++        // The home was made by the first patch; the second one finds it there.
++        #expect(text.contains("own 501:20 '/Users/\(MacOSOfflineSetupPatcher.setupAdminName)'\n"))
++        #expect(text.contains("own 501:20 '/Users/\(MacOSOfflineSetupPatcher.setupAdminName)/Library/Preferences'\n"))
++    }
++
++    @Test("the no-boot patch needs macOS's first-boot state")
++    func needsFirstBoot() throws {
++        let volume = try FakeDataVolume()
++        defer { volume.remove() }
++        try FileManager.default.removeItem(at: volume.url("private/var/db/dslocal/nodes/Default/groups/admin.plist"))
++        #expect(throws: Error.self) {
++            try MacOSOfflineSetupPatcher(noBoot: noBoot(Self.password, script: scriptURL()))
++                .patchDataVolume(at: volume.root)
++        }
++    }
++
++    @Test("the no-boot patch never writes through a symbolic link on the guest's volume")
++    func refusesSymbolicLinks() throws {
++        let volume = try FakeDataVolume()
++        defer { volume.remove() }
++        let outside = FileManager.default.temporaryDirectory.appendingPathComponent("mcomp-vm-outside-\(UUID().uuidString)")
++        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
++        defer { try? FileManager.default.removeItem(at: outside) }
++        try FileManager.default.createDirectory(at: volume.url("Users"), withIntermediateDirectories: true)
++        try FileManager.default.createSymbolicLink(at: volume.url("Users/lume"), withDestinationURL: outside)
++        #expect(throws: Error.self) {
++            try MacOSOfflineSetupPatcher(noBoot: noBoot(Self.password, script: scriptURL()))
++                .patchDataVolume(at: volume.root)
++        }
++        #expect(try FileManager.default.contentsOfDirectory(atPath: outside.path).isEmpty)
++    }
++
++    @Test("overlays: no links, no setuid or writable files, nothing in homes")
++    func overlayRules() throws {
++        #expect(throws: Error.self) { try MacOSOfflineSetupPatcher.checkOverlayPath("Users/lume/.ssh/authorized_keys") }
++        #expect(throws: Error.self) { try MacOSOfflineSetupPatcher.checkOverlayPath("private/../etc") }
++        try MacOSOfflineSetupPatcher.checkOverlayPath("private/etc/ssh/sshd_config.d/10-mcomp.conf")
++
++        for files in [
++            ["usr/local/bin/tool": ("x", 0o4755)],
++            ["private/etc/ssh/sshd_config.d/10-mcomp.conf": ("x", 0o666)],
++        ] {
++            let volume = try FakeDataVolume()
++            defer { volume.remove() }
++            let overlay = try makeOverlay(files)
++            defer { try? FileManager.default.removeItem(at: overlay) }
++            #expect(throws: Error.self) {
++                try MacOSOfflineSetupPatcher(noBoot: noBoot(Self.password, overlay: overlay, script: scriptURL()))
++                    .patchDataVolume(at: volume.root)
++            }
++        }
++
++        let volume = try FakeDataVolume()
++        defer { volume.remove() }
++        let overlay = try makeOverlay(["private/etc/a": ("x", 0o644)])
++        defer { try? FileManager.default.removeItem(at: overlay) }
++        try FileManager.default.createSymbolicLink(
++            at: overlay.appendingPathComponent("private/etc/link"), withDestinationURL: URL(fileURLWithPath: "/etc/hosts"))
++        #expect(throws: Error.self) {
++            try MacOSOfflineSetupPatcher(noBoot: noBoot(Self.password, overlay: overlay, script: scriptURL()))
++                .patchDataVolume(at: volume.root)
++        }
++    }
++
++    @Test("the stock offline patch is unchanged: lume/lume, nothing added")
++    func stockPatchUnchanged() throws {
++        let volume = try FakeDataVolume()
++        defer { volume.remove() }
++        try MacOSOfflineSetupPatcher().patchDataVolume(at: volume.root)
++        #expect(decodeKCPassword(try Data(contentsOf: volume.url("private/etc/kcpassword"))) == "lume")
++        #expect(FileManager.default.fileExists(atPath: volume.url("Users/lume/Desktop").path))
++        #expect(try FileManager.default.contentsOfDirectory(atPath: volume.url("Library/LaunchDaemons").path).isEmpty)
++    }
++}
