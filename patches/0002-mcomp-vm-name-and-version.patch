@@ -2,8 +2,8 @@ From: Metavert LLC <jon@metavert.io>
 Subject: [PATCH] mcomp-vm: show its own name and version
 
 The command name in usage lines and help is mcomp-vm, `--version` prints
-the Lume version and the mcomp-vm revision (0.7.2-mcomp.2), and the help
-banner says what it is, "mcomp-vm 0.7.2-mcomp.2: metacomputer's build of
+the Lume version and the mcomp-vm revision (0.7.2-mcomp.3), and the help
+banner says what it is, "mcomp-vm 0.7.2-mcomp.3: metacomputer's build of
 Lume 0.7.2", without Lume's logo. The native VM window and its menu use
 the same name.
 Nothing users depend on changes: the ~/.lume storage, the settings file,
@@ -22,7 +22,7 @@ report.
 
 diff --git a/libs/lume/src/MCompVM.swift b/libs/lume/src/MCompVM.swift
 new file mode 100644
-index 0000000..723a098
+index 0000000..8c2792a
 --- /dev/null
 +++ b/libs/lume/src/MCompVM.swift
 @@ -0,0 +1,18 @@
@@ -39,7 +39,7 @@ index 0000000..723a098
 +    static let name = "mcomp-vm"
 +
 +    /// This build's revision on top of the Lume release (MCOMP_REVISION in UPSTREAM).
-+    static let revision = 2
++    static let revision = 3
 +
 +    /// What `--version` prints: the Lume version, then `-mcomp.<revision>`.
 +    static var version: String { "\(Lume.Version.current)-mcomp.\(revision)" }
