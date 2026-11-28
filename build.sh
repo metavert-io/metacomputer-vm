@@ -67,6 +67,7 @@ for flag in --no-share-folders --setup-typing-socket; do
 done
 "$OUT/lume" create --help 2>&1 | grep -q -- "--isolated-install" || die "the built binary lacks create --isolated-install"
 "$OUT/lume" setup --help 2>&1 | grep -q -- "--no-boot" || die "the built binary lacks setup --no-boot"
+"$OUT/lume" set --help 2>&1 | grep -q -- "--network" || die "the built binary lacks set --network"
 "$OUT/lume" type --help >/dev/null 2>&1 || die "the built binary lacks the type command"
 {
   echo "version=$VERSION"

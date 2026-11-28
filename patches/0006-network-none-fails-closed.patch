@@ -1,0 +1,449 @@
+From: Metavert LLC <jon@metavert.io>
+Subject: [PATCH] Network mode "none": a VM with no stored network runs only on one given per run
+
+A VM's stored network mode is what `run` uses when it isn't given
+--network: NAT by default, so a run that forgets --network puts the VM
+on NAT. A new stored mode makes that fail closed:
+- "none" (create --network none, set --network none) stores no network.
+  A run of such a VM without --network is refused, naming the flag;
+  `run --network gateway:...` (or nat, bridged) works as before.
+- create --isolated-install stores "none" too, and refuses any other
+  --network. --unattended with "none" is refused (its setup boots on the
+  stored network).
+- set --network changes a stopped VM's stored mode (nat, bridged[:if],
+  none; gateway is per run and isn't stored).
+- `run --network none` is refused: "none" is stored, not run.
+- A macOS install of a VM stored with "none" gets no network device.
+Other VMs are unchanged: their stored mode applies as before.
+---
+ libs/lume/src/Commands/Create.swift           | 24 +++--
+ libs/lume/src/Commands/Run.swift              |  1 +
+ libs/lume/src/Commands/Set.swift              | 25 ++++-
+ libs/lume/src/Errors/Errors.swift             |  4 +
+ libs/lume/src/LumeController.swift            |  7 +-
+ libs/lume/src/VM/NetworkMode.swift            | 26 ++++-
+ libs/lume/src/VM/VM.swift                     | 26 +++++
+ .../VMVirtualizationService.swift             |  7 +-
+ libs/lume/tests/StoredNetworkNoneTests.swift  | 99 +++++++++++++++++++
+ 9 files changed, 207 insertions(+), 12 deletions(-)
+ create mode 100644 libs/lume/tests/StoredNetworkNoneTests.swift
+
+diff --git a/libs/lume/src/Commands/Create.swift b/libs/lume/src/Commands/Create.swift
+index 67a8af3..c87ca50 100644
+--- a/libs/lume/src/Commands/Create.swift
++++ b/libs/lume/src/Commands/Create.swift
+@@ -74,19 +74,22 @@ struct Create: AsyncParsableCommand {
+ 
+     @Option(
+         name: .customLong("network"),
+-        help: "Network mode: 'nat' (default), 'bridged' (auto-select interface), or 'bridged:<interface>' (e.g. 'bridged:en0')")
+-    var network: String = "nat"
++        help: "Network mode: 'nat' (default), 'bridged' (auto-select interface), 'bridged:<interface>' (e.g. 'bridged:en0'), or 'none': no stored network, so every run must give one with --network")
++    var network: String?
+ 
+     @Flag(
+         name: .customLong("isolated-install"),
+-        help: "macOS: run the installer with no network device and nothing shared with this Mac (no audio, clipboard or folder devices). Not with --unattended, whose setup boots the VM on its stored network; use 'setup --no-boot' after the first boot instead.")
++        help: "macOS: run the installer with no network device and nothing shared with this Mac (no audio, clipboard or folder devices), and store network 'none', so every run must give one with --network. Not with --unattended, whose setup boots the VM on its stored network; use 'setup --no-boot' after the first boot instead.")
+     var isolatedInstall: Bool = false
+ 
+-    private var parsedNetworkMode: NetworkMode {
++    /// The network mode stored with the VM: `--network`, 'nat' by default,
++    /// and 'none' for `--isolated-install`.
++    var storedNetworkMode: NetworkMode {
+         get throws {
++            guard let network else { return isolatedInstall ? .noNetwork : .nat }
+             guard let mode = NetworkMode.parse(network) else {
+                 throw ValidationError(
+-                    "Invalid network mode '\(network)'. Expected 'nat', 'bridged', or 'bridged:<interface>'."
++                    "Invalid network mode '\(network)'. Expected 'nat', 'bridged', 'bridged:<interface>' or 'none'."
+                 )
+             }
+             try mode.checkStorable()
+@@ -105,6 +108,15 @@ struct Create: AsyncParsableCommand {
+             throw ValidationError(
+                 "--unattended boots the VM on its stored network to finish setup, which --isolated-install avoids: create the VM, boot it once on the network you choose, then run 'setup --no-boot'.")
+         }
++        let stored = try storedNetworkMode
++        if isolatedInstall && stored != .noNetwork {
++            throw ValidationError(
++                "--isolated-install stores network 'none', so every run must give one with --network: leave --network out (or give --network none).")
++        }
++        if unattended != nil && stored == .noNetwork {
++            throw ValidationError(
++                "--unattended boots the VM on its stored network, and --network none stores none.")
++        }
+     }
+ 
+     @MainActor
+@@ -158,7 +170,7 @@ struct Create: AsyncParsableCommand {
+             debugDir: debugDir,
+             noDisplay: unattendedConfig != nil ? true : noDisplay,  // Default to no-display for unattended
+             vncPort: vncPort,
+-            networkMode: parsedNetworkMode,
++            networkMode: try storedNetworkMode,
+             isolatedInstall: isolatedInstall
+         )
+     }
+diff --git a/libs/lume/src/Commands/Run.swift b/libs/lume/src/Commands/Run.swift
+index a2ca4c3..ff6534f 100644
+--- a/libs/lume/src/Commands/Run.swift
++++ b/libs/lume/src/Commands/Run.swift
+@@ -226,6 +226,7 @@ struct Run: AsyncParsableCommand {
+             throw ValidationError(
+                 "'--vnc disabled' starts no VNC server, so it cannot be combined with '\(option)'.")
+         }
++        try parsedNetworkMode?.checkRunnable()
+         if setupTypingSocket?.isEmpty == true {
+             throw ValidationError("'--setup-typing-socket' needs a path in the VM's directory.")
+         }
+diff --git a/libs/lume/src/Commands/Set.swift b/libs/lume/src/Commands/Set.swift
+index ff595db..8158342 100644
+--- a/libs/lume/src/Commands/Set.swift
++++ b/libs/lume/src/Commands/Set.swift
+@@ -33,6 +33,28 @@ struct Set: AsyncParsableCommand {
+     )
+     var macAddress: String?
+ 
++    @Option(
++        name: .customLong("network"),
++        help: "New stored network mode: 'nat', 'bridged', 'bridged:<interface>', or 'none' (no stored network: every run must give one with --network). The VM must be stopped.")
++    var network: String?
++
++    /// `--network`, parsed; gateway modes are per run and can't be stored.
++    var parsedNetworkMode: NetworkMode? {
++        get throws {
++            guard let network else { return nil }
++            guard let mode = NetworkMode.parse(network) else {
++                throw ValidationError(
++                    "Invalid network mode '\(network)'. Expected 'nat', 'bridged', 'bridged:<interface>' or 'none'.")
++            }
++            try mode.checkStorable()
++            return mode
++        }
++    }
++
++    func validate() throws {
++        _ = try parsedNetworkMode
++    }
++
+     @Option(name: .customLong("storage"), help: "VM storage location to use or direct path to VM location")
+     var storage: String?
+ 
+@@ -68,7 +90,8 @@ struct Set: AsyncParsableCommand {
+             storage: storage,
+             noBackup: noBackup,
+             keepBackup: keepBackup,
+-            dryRun: dryRun
++            dryRun: dryRun,
++            networkMode: try parsedNetworkMode
+         )
+     }
+ }
+diff --git a/libs/lume/src/Errors/Errors.swift b/libs/lume/src/Errors/Errors.swift
+index b632c13..9ffc75e 100644
+--- a/libs/lume/src/Errors/Errors.swift
++++ b/libs/lume/src/Errors/Errors.swift
+@@ -188,6 +188,8 @@ enum VMError: Error, LocalizedError {
+     case invalidDisplayResolution(String)
+     case stillProvisioning(String)
+     case insufficientHostSpace(name: String, volume: String, required: UInt64, available: UInt64)
++    /// A VM stored with network "none", run without `--network`.
++    case noNetworkChosen(String)
+     var errorDescription: String? {
+         switch self {
+         case .alreadyExists(let name):
+@@ -221,6 +223,8 @@ enum VMError: Error, LocalizedError {
+             return "Internal error: \(message)"
+         case .unsupportedOS(let os):
+             return "Unsupported operating system: \(os)"
++        case .noNetworkChosen(let name):
++            return "Virtual machine '\(name)' has no stored network (network 'none'), so each run must choose one: add --network gateway:<socket path> (or nat, bridged[:<interface>])."
+         case .invalidDisplayResolution(let resolution):
+             return "Invalid display resolution: \(resolution)"
+         case .stillProvisioning(let name):
+diff --git a/libs/lume/src/LumeController.swift b/libs/lume/src/LumeController.swift
+index 23fe966..a53456b 100644
+--- a/libs/lume/src/LumeController.swift
++++ b/libs/lume/src/LumeController.swift
+@@ -1215,7 +1215,8 @@ final class LumeController {
+         storage: String? = nil,
+         noBackup: Bool = false,
+         keepBackup: Bool = false,
+-        dryRun: Bool = false
++        dryRun: Bool = false,
++        networkMode: NetworkMode? = nil
+     ) throws {
+         if noBackup && keepBackup {
+             throw ValidationError("--no-backup and --keep-backup cannot be used together")
+@@ -1235,6 +1236,7 @@ final class LumeController {
+                 "display": display ?? "unchanged",
+                 "machine_identifier": machineIdentifier ?? "unchanged",
+                 "mac_address": macAddress ?? "unchanged",
++                "network": networkMode?.description ?? "unchanged",
+             ])
+         do {
+             // Find the actual location of the VM
+@@ -1265,6 +1267,9 @@ final class LumeController {
+             if let macAddress = macAddress {
+                 try vm.setMacAddress(Self.parseMacAddress(macAddress))
+             }
++            if let networkMode {
++                try vm.setNetworkMode(networkMode)
++            }
+ 
+             Logger.info("VM settings updated successfully", metadata: ["name": normalizedName])
+         } catch {
+diff --git a/libs/lume/src/VM/NetworkMode.swift b/libs/lume/src/VM/NetworkMode.swift
+index fff5955..7489621 100644
+--- a/libs/lume/src/VM/NetworkMode.swift
++++ b/libs/lume/src/VM/NetworkMode.swift
+@@ -3,7 +3,9 @@ import Foundation
+ 
+ /// Represents the networking mode for a virtual machine.
+ ///
+-/// Supports NAT (default), bridged and gateway networking modes.
++/// Supports NAT (default), bridged and gateway networking modes, and "none".
++/// "none" is stored with a VM that has no network of its own: each run must
++/// choose one with `--network`, and a run that doesn't is refused.
+ /// Bridged networking allows the VM to get its own IP on the LAN via DHCP,
+ /// bypassing the host's routing table entirely. Gateway networking connects
+ /// the VM to a user-mode network gateway (Cua's `cua-netgw`) through a
+@@ -17,10 +19,14 @@ import Foundation
+ ///     gateway's datagram socket (vfkit protocol). Its control socket,
+ ///     which reports the guest's address, is `control.sock` in the same
+ ///     folder.
++///   - `"none"` → `.noNetwork`: stored only (`create --network none`,
++///     `create --isolated-install`, `set --network none`).
+ enum NetworkMode: Equatable, CustomStringConvertible {
+     case nat
+     case bridged(interface: String?)
+     case gateway(socket: String)
++    /// No stored network: the VM runs only on a network given for the run.
++    case noNetwork
+ 
+     /// Parse a network mode string.
+     ///
+@@ -38,6 +44,10 @@ enum NetworkMode: Equatable, CustomStringConvertible {
+             return .nat
+         }
+ 
++        if lowercased == "none" {
++            return .noNetwork
++        }
++
+         if lowercased == "bridged" {
+             return .bridged(interface: nil)
+         }
+@@ -72,6 +82,18 @@ enum NetworkMode: Equatable, CustomStringConvertible {
+             return "bridged"
+         case .gateway(let socket):
+             return "gateway:\(socket)"
++        case .noNetwork:
++            return "none"
++        }
++    }
++
++    /// Refuses a mode no run can use: "none" is stored with a VM to say that
++    /// each run must give its own network.
++    func checkRunnable() throws {
++        if self == .noNetwork {
++            throw ValidationError(
++                "'--network none' is stored with a VM (create, set); a run needs a network: nat, bridged[:<interface>] or gateway:<socket path>"
++            )
+         }
+     }
+ 
+@@ -107,7 +129,7 @@ extension NetworkMode: Codable {
+         guard let mode = NetworkMode.parse(string) else {
+             throw DecodingError.dataCorruptedError(
+                 in: container,
+-                debugDescription: "Invalid network mode: \(string). Expected 'nat', 'bridged', 'bridged:<interface>' or 'gateway:<socket path>'."
++                debugDescription: "Invalid network mode: \(string). Expected 'nat', 'bridged', 'bridged:<interface>', 'gateway:<socket path>' or 'none'."
+             )
+         }
+         self = mode
+diff --git a/libs/lume/src/VM/VM.swift b/libs/lume/src/VM/VM.swift
+index 9b35357..9b6daf9 100644
+--- a/libs/lume/src/VM/VM.swift
++++ b/libs/lume/src/VM/VM.swift
+@@ -242,6 +242,17 @@ class VM {
+ 
+     // MARK: - VM Lifecycle Management
+ 
++    /// The network a run uses: the one given for it, else the stored one. A
++    /// VM stored with "none" (`create --network none`, `--isolated-install`,
++    /// `set --network none`) is refused unless the run gives one.
++    nonisolated static func runNetworkMode(
++        requested: NetworkMode?, stored: NetworkMode, vmName: String
++    ) throws -> NetworkMode {
++        let mode = requested ?? stored
++        guard mode != .noNetwork else { throw VMError.noNetworkChosen(vmName) }
++        return mode
++    }
++
+     static func shouldStartClipboardWatcher(
+         displayMode: DisplayMode,
+         osType: String,
+@@ -269,6 +280,10 @@ class VM {
+         ) {
+             throw VMError.vncDisabledConflict(option)
+         }
++        // Before anything else: a VM stored without a network runs only on
++        // one given for this run.
++        _ = try Self.runNetworkMode(
++            requested: networkMode, stored: vmDirContext.config.networkMode, vmName: vmDirContext.name)
+ 
+         guard let resizeGuard = try vmDirContext.dir.tryAcquireResizeGuard(exclusive: false) else {
+             throw DiskResizeError.resizeInProgress(vmDirContext.name)
+@@ -1393,6 +1408,17 @@ class VM {
+         try vmDirContext.saveConfig()
+     }
+ 
++    /// Changes the stored network mode (`set --network`); per-run modes
++    /// (gateway) are refused.
++    func setNetworkMode(_ newNetworkMode: NetworkMode) throws {
++        guard !isRunning else {
++            throw VMError.alreadyRunning(vmDirContext.name)
++        }
++        try newNetworkMode.checkStorable()
++        vmDirContext.config.setNetworkMode(newNetworkMode)
++        try vmDirContext.saveConfig()
++    }
++
+     // MARK: - VNC Management
+ 
+     func getVNCUrl() -> String? {
+diff --git a/libs/lume/src/Virtualization/VMVirtualizationService.swift b/libs/lume/src/Virtualization/VMVirtualizationService.swift
+index 8192d16..60c3101 100644
+--- a/libs/lume/src/Virtualization/VMVirtualizationService.swift
++++ b/libs/lume/src/Virtualization/VMVirtualizationService.swift
+@@ -406,6 +406,8 @@ class BaseVirtualizationService: VMVirtualizationService {
+         case .gateway(let socket):
+             Logger.info("Using gateway networking", metadata: ["socket": socket])
+             network.attachment = try GatewayNetwork.attachment(socket: socket)
++        case .noNetwork:
++            throw VMError.internalError("network 'none' has no network device")
+         }
+ 
+         network.macAddress = vzMacAddress
+@@ -413,11 +415,12 @@ class BaseVirtualizationService: VMVirtualizationService {
+     }
+ 
+     /// The VM's network devices: one, in the context's network mode, or none
+-    /// when the context says `noNetwork`.
++    /// when the context says `noNetwork` or the mode is "none" (a macOS
++    /// install of a VM stored without a network; runs never get here with it).
+     static func networkDevices(
+         for config: VMVirtualizationServiceContext
+     ) throws -> [VZNetworkDeviceConfiguration] {
+-        guard !config.noNetwork else { return [] }
++        guard !config.noNetwork, config.networkMode != .noNetwork else { return [] }
+         return [
+             try createNetworkDeviceConfiguration(
+                 macAddress: config.macAddress,
+diff --git a/libs/lume/tests/StoredNetworkNoneTests.swift b/libs/lume/tests/StoredNetworkNoneTests.swift
+new file mode 100644
+index 0000000..c334cce
+--- /dev/null
++++ b/libs/lume/tests/StoredNetworkNoneTests.swift
+@@ -0,0 +1,99 @@
++import Foundation
++import Testing
++import Virtualization
++
++@testable import lume
++
++@MainActor
++@Suite("Network 'none': a VM with no stored network runs only on one given per run")
++struct StoredNetworkNoneTests {
++    @Test("'none' parses, prints, stores and round-trips through the VM's config")
++    func noneMode() throws {
++        #expect(NetworkMode.parse("none") == .noNetwork)
++        #expect(NetworkMode.parse("NONE") == .noNetwork)
++        #expect(NetworkMode.noNetwork.description == "none")
++        try NetworkMode.noNetwork.checkStorable()
++        #expect(throws: Error.self) { try NetworkMode.noNetwork.checkRunnable() }
++        try NetworkMode.nat.checkRunnable()
++
++        let config = try VMConfig(
++            os: "macOS", cpuCount: 2, memorySize: 4 << 30, diskSize: 30 << 30, display: "1024x768",
++            networkMode: .noNetwork)
++        let data = try JSONEncoder().encode(config)
++        #expect(String(decoding: data, as: UTF8.self).contains("\"networkMode\":\"none\""))
++        #expect(try JSONDecoder().decode(VMConfig.self, from: data).networkMode == .noNetwork)
++    }
++
++    @Test("a run without --network on a VM stored with 'none' is refused, naming --network")
++    func runNeedsANetwork() throws {
++        do {
++            _ = try VM.runNetworkMode(requested: nil, stored: .noNetwork, vmName: "isolated")
++            Issue.record("a run with no network was allowed")
++        } catch {
++            #expect(error.localizedDescription.contains("--network"))
++            #expect(error.localizedDescription.contains("isolated"))
++        }
++        let gateway = NetworkMode.gateway(socket: "/tmp/x/net.sock")
++        #expect(try VM.runNetworkMode(requested: gateway, stored: .noNetwork, vmName: "isolated") == gateway)
++        #expect(try VM.runNetworkMode(requested: .nat, stored: .noNetwork, vmName: "isolated") == .nat)
++        // Other VMs are unchanged: their stored mode applies when no --network is given.
++        #expect(try VM.runNetworkMode(requested: nil, stored: .nat, vmName: "stock") == .nat)
++        #expect(throws: Error.self) {
++            _ = try VM.runNetworkMode(requested: .noNetwork, stored: .nat, vmName: "stock")
++        }
++    }
++
++    @Test("run --network none is refused; run --network gateway: still parses")
++    func runFlag() throws {
++        #expect(throws: Error.self) { _ = try Lume.parseAsRoot(["run", "vm", "--network", "none"]) }
++        let run = try #require(try Lume.parseAsRoot(["run", "vm", "--network", "gateway:/tmp/g/net.sock"]) as? Run)
++        #expect(run.network == "gateway:/tmp/g/net.sock")
++    }
++
++    @Test("create: 'nat' by default, '--network none' stores none, --isolated-install stores none")
++    func createStoresNone() throws {
++        let stock = try #require(try Lume.parseAsRoot(["create", "vm"]) as? Create)
++        #expect(try stock.storedNetworkMode == .nat)
++        let none = try #require(try Lume.parseAsRoot(["create", "vm", "--network", "none"]) as? Create)
++        #expect(try none.storedNetworkMode == .noNetwork)
++        let isolated = try #require(try Lume.parseAsRoot(["create", "vm", "--isolated-install"]) as? Create)
++        #expect(try isolated.storedNetworkMode == .noNetwork)
++        let both = try #require(
++            try Lume.parseAsRoot(["create", "vm", "--isolated-install", "--network", "none"]) as? Create)
++        #expect(try both.storedNetworkMode == .noNetwork)
++        for bad in [
++            ["create", "vm", "--isolated-install", "--network", "nat"],
++            ["create", "vm", "--isolated-install", "--network", "bridged"],
++            ["create", "vm", "--network", "none", "--unattended", "tahoe"],
++            ["create", "vm", "--network", "gateway:/tmp/g/net.sock"],
++        ] {
++            #expect(throws: Error.self) { _ = try Lume.parseAsRoot(bad) }
++        }
++    }
++
++    @Test("set --network stores a mode; gateway modes are per run")
++    func setNetwork() throws {
++        let none = try #require(try Lume.parseAsRoot(["set", "vm", "--network", "none"]) as? Set)
++        #expect(try none.parsedNetworkMode == .noNetwork)
++        let nat = try #require(try Lume.parseAsRoot(["set", "vm", "--network", "nat"]) as? Set)
++        #expect(try nat.parsedNetworkMode == .nat)
++        let unchanged = try #require(try Lume.parseAsRoot(["set", "vm", "--cpu", "2"]) as? Set)
++        #expect(try unchanged.parsedNetworkMode == nil)
++        #expect(throws: Error.self) { _ = try Lume.parseAsRoot(["set", "vm", "--network", "gateway:/tmp/g/net.sock"]) }
++        #expect(throws: Error.self) { _ = try Lume.parseAsRoot(["set", "vm", "--network", "nowhere"]) }
++    }
++
++    @Test("a VM stored with 'none' gets no network device")
++    func noDevice() throws {
++        let context = VMVirtualizationServiceContext(
++            cpuCount: 2, memorySize: 4 << 30, display: "1024x768", sharedDirectories: nil, mount: nil,
++            hardwareModel: nil, machineIdentifier: nil, macAddress: "72:4a:d7:3e:62:5f",
++            diskPath: Path("/tmp/none.img"), nvramPath: Path("/tmp/none.nvram"), recoveryMode: false,
++            usbMassStoragePaths: nil, additionalDiskPaths: nil, networkMode: .noNetwork)
++        #expect(try BaseVirtualizationService.networkDevices(for: context).isEmpty)
++        #expect(throws: Error.self) {
++            _ = try BaseVirtualizationService.createNetworkDeviceConfiguration(
++                macAddress: "72:4a:d7:3e:62:5f", networkMode: .noNetwork)
++        }
++    }
++}

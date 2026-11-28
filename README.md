@@ -7,7 +7,8 @@ keep a VM apart from your Mac:
 - flags that leave out the devices connecting a VM to your Mac's clipboard,
   audio, Rosetta and folders, which the VM's window follows too;
 - a macOS install and setup that never put the VM on a network you didn't
-  choose;
+  choose, and a stored network mode, "none", that makes a run without
+  `--network` fail instead of falling back to NAT;
 - two setup helps, paste and typing, for a macOS VM's first approvals in a
   run with no VNC server.
 
@@ -77,7 +78,7 @@ mcomp-vm setup my-mac --no-boot --admin-password-file ./admin-password \
 
 - **`create --isolated-install`**: the installer VM has no network device and
   shares nothing with your Mac (no audio, clipboard or folder devices). It
-  can't be combined with `--unattended`.
+  stores network "none" (below) and can't be combined with `--unattended`.
 - **`setup --no-boot`**: Lume's offline patch only, so the VM isn't booted.
   - The setup admin (`lume`, uid 501) gets your password, from standard input
     (`--admin-password-stdin`, not echoed at a terminal) or from a file only
@@ -112,6 +113,25 @@ mcomp-vm setup my-mac --no-boot --admin-password-file ./admin-password \
     owner afterwards.
 
 Without these flags, `create` and `setup` behave as Lume's do.
+
+### No stored network: "none"
+
+A VM's stored network is what `run` uses when it isn't given `--network`:
+NAT, unless you chose otherwise at `create`. Forget `--network` once and an
+isolated VM is on NAT. Network "none" makes that fail closed:
+
+```bash
+mcomp-vm create my-vm --network none          # or: mcomp-vm set my-vm --network none
+mcomp-vm run my-vm                            # refused: "... add --network gateway:<socket path> ..."
+mcomp-vm run my-vm --network gateway:/path/to/net.sock   # runs
+```
+
+- `create --network none` and `set NAME --network none` store it;
+  `create --isolated-install` stores it too. `set --network nat` (or
+  `bridged`) changes it back. Gateway networking is per run, never stored.
+- A run of such a VM without `--network` is refused before anything starts.
+  `run --network none` is refused too: "none" is stored, not run.
+- Other VMs are unchanged.
 
 ## Setup help: paste and typing
 
@@ -204,6 +224,8 @@ The patches:
   `create --isolated-install` and `setup --no-boot`.
 - `0005-setup-help-paste-and-typing.patch`: Paste with VNC off,
   `--setup-typing-socket` and `type`.
+- `0006-network-none-fails-closed.patch`: network "none"
+  (`create --network none`, `set --network`, and `--isolated-install`).
 
 The binary is signed locally (ad hoc) with Lume's own virtualization
 entitlement, the way Lume's `install-local.sh` builds it.
@@ -211,7 +233,7 @@ entitlement, the way Lume's `install-local.sh` builds it.
 ## Versions
 
 A version is the Lume version, then `-mcomp.` and mcomp-vm's revision:
-**0.7.2-mcomp.3** is Lume 0.7.2 with this repository's five patches, tagged
+**0.7.2-mcomp.3** is Lume 0.7.2 with this repository's six patches, tagged
 `v0.7.2-mcomp.3`. The revision goes up with every release.
 
 `mcomp-vm --version` prints the version. `BUILD_INFO` in the install folder

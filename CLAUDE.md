@@ -34,6 +34,10 @@ release plus patches:
     --setup-typing-socket PATH` with `mcomp-vm type --socket PATH` types
     stdin into the window. Both send key events to VZVirtualMachineView
     in-process; no VNC server, no network.
+  - `0006`: network mode "none" (`create --network none`,
+    `set --network`, stored by `create --isolated-install`): a run of such
+    a VM without `--network` is refused, so it never falls back to NAT.
+    `run --network none` is refused.
 - Everything else stays Lume's, and users depend on it: the `~/.lume` VM
   storage, the settings file (`~/.config/lume/config.yaml`), the `LUME_*`
   environment variables, the `lume serve` API, `Lume.Version.current` (the
@@ -77,8 +81,8 @@ the whole suite only on a Mac whose Lume setup you can afford to disturb.
 `build.sh` already fails unless `--version` is exactly
 `$LUME_VERSION-mcomp.$MCOMP_REVISION`, `run --help` lists
 `--no-host-sharing`, `--no-share-folders` and `--setup-typing-socket`,
-`create --help` lists `--isolated-install`, `setup --help` lists `--no-boot`
-and `type --help` runs. To look at the binary yourself (all read-only):
+`create --help` lists `--isolated-install`, `setup --help` lists `--no-boot`,
+`set --help` lists `--network` and `type --help` runs. To look at the binary yourself (all read-only):
 
 ```bash
 export LUME_TELEMETRY_ENABLED=0
@@ -178,6 +182,9 @@ this repository's `install.sh`.
   `/var/db/mcomp-vm/first-login.done`), `run --no-share-folders`,
   `run --setup-typing-socket` and `type --socket`. Runs that list the
   devices one by one need `--no-share-folders` to keep folders off.
+- A macOS VM made with `--isolated-install` is stored with network "none":
+  every run, including metacomputer's, must pass `--network`. Keep a run
+  without it refused; never default it back to NAT.
 - The typing channel is for setup only: keystrokes through it look like real
   hardware to macOS. Never expose it through `serve`, the MCP server or any
   other API, and never start a socket unless a run asks for one.
