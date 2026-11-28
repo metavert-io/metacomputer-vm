@@ -1,0 +1,1191 @@
+From: Metavert LLC <jon@metavert.io>
+Subject: [PATCH] Setup help: Paste with VNC off, and an opt-in typing channel
+
+Two helps for setting a macOS VM up through its window on this Mac, for
+runs with no VNC server (`--vnc disabled`):
+- Paste. Lume's Paste puts the host clipboard on the guest's pasteboard
+  over SSH, then sends Command-V through its VNC input client, which a
+  run with no VNC server doesn't have. In such a run, Paste (and a
+  Command-V in the window) now types the clipboard's text through the
+  window's own view instead, as the VM's keyboard: one line of printable
+  ASCII on a US layout, nothing on the guest's pasteboard, no SSH. It
+  still needs clipboard sharing (--share-clipboard, the default). Copy in
+  such a run says it needs VNC.
+- run --setup-typing-socket PATH creates, only when given, an owner-only
+  (0600) Unix socket in the VM's directory; it checks each peer's uid
+  and is removed when the run ends. `mcomp-vm type --socket PATH` reads
+  text from standard input (never the command line; not echoed at a
+  terminal) and the run types it into the window the same way: letters,
+  digits and hyphens. It refuses when the window isn't open. The text is
+  never logged.
+Both check Caps Lock and the modifier keys before every character; if
+they change, typing stops at once and says how far it got, never what.
+Keystrokes sent this way look like real hardware to macOS, so they can
+answer the guest's privacy prompts: the socket is for setup, not for
+programs that use the VM. Runs with VNC, or without the new flag, are
+unchanged.
+---
+ libs/lume/src/Commands/Run.swift          |  13 +-
+ libs/lume/src/Commands/TypeText.swift     |  34 +++
+ libs/lume/src/LumeController.swift        |   6 +-
+ libs/lume/src/Utils/CommandRegistry.swift |   1 +
+ libs/lume/src/VM/GuestKeyboard.swift      | 156 ++++++++++
+ libs/lume/src/VM/SetupTypingSocket.swift  | 341 ++++++++++++++++++++++
+ libs/lume/src/VM/VM.swift                 |  55 +++-
+ libs/lume/src/VM/VMDisplayPresenter.swift |  87 +++++-
+ libs/lume/tests/Mocks/MockVM.swift        |   5 +-
+ libs/lume/tests/SetupHelpTests.swift      | 219 ++++++++++++++
+ 10 files changed, 908 insertions(+), 9 deletions(-)
+ create mode 100644 libs/lume/src/Commands/TypeText.swift
+ create mode 100644 libs/lume/src/VM/GuestKeyboard.swift
+ create mode 100644 libs/lume/src/VM/SetupTypingSocket.swift
+ create mode 100644 libs/lume/tests/SetupHelpTests.swift
+
+diff --git a/libs/lume/src/Commands/Run.swift b/libs/lume/src/Commands/Run.swift
+index 92a811b..a2ca4c3 100644
+--- a/libs/lume/src/Commands/Run.swift
++++ b/libs/lume/src/Commands/Run.swift
+@@ -132,6 +132,13 @@ struct Run: AsyncParsableCommand {
+         help: "Let the VM window share host folders while the VM runs: Share Folder, file drops and (macOS) the live-share device (default: on). Folders named with --shared-dir are shared either way.")
+     var shareFolders: Bool = true
+ 
++    @Option(
++        name: .customLong("setup-typing-socket"),
++        help: ArgumentHelp(
++            "Setup only: an owner-only Unix socket at this path in the VM's directory, through which 'type' types into the VM's window as keyboard input. Removed when the run ends.",
++            valueName: "path"))
++    var setupTypingSocket: String?
++
+     @Flag(
+         name: .customLong("no-host-sharing"),
+         help: "Isolate the guest from the host: --no-share-clipboard --no-share-audio --no-share-rosetta --no-share-folders.")
+@@ -219,6 +226,9 @@ struct Run: AsyncParsableCommand {
+             throw ValidationError(
+                 "'--vnc disabled' starts no VNC server, so it cannot be combined with '\(option)'.")
+         }
++        if setupTypingSocket?.isEmpty == true {
++            throw ValidationError("'--setup-typing-socket' needs a path in the VM's directory.")
++        }
+         if clipboard && !hostSharing.clipboard {
+             throw ValidationError(
+                 "'--clipboard' turns on clipboard sync, which '--no-share-clipboard' (or '--no-host-sharing') turns off: use one or the other.")
+@@ -264,7 +274,8 @@ struct Run: AsyncParsableCommand {
+             networkMode: parsedNetworkMode,
+             clipboard: clipboard,
+             vncPolicy: vnc,
+-            hostSharing: hostSharing
++            hostSharing: hostSharing,
++            setupTypingSocket: setupTypingSocket
+         )
+     }
+ }
+diff --git a/libs/lume/src/Commands/TypeText.swift b/libs/lume/src/Commands/TypeText.swift
+new file mode 100644
+index 0000000..72f4bfc
+--- /dev/null
++++ b/libs/lume/src/Commands/TypeText.swift
+@@ -0,0 +1,34 @@
++import ArgumentParser
++import Foundation
++
++struct TypeText: AsyncParsableCommand {
++    static let configuration = CommandConfiguration(
++        commandName: "type",
++        abstract: "Setup only: type text from standard input into a running VM's window",
++        discussion: """
++            Types text read from standard input (never the command line) into a VM
++            started with `run --setup-typing-socket PATH`, through its window on
++            this Mac, as if on its keyboard: letters, digits and hyphens (a
++            typeable password), on a US keyboard layout. At a terminal the input
++            isn't echoed. The text is never logged. It refuses when the VM's window
++            isn't open.
++
++            This is for setting a VM up: to macOS, these keystrokes look like real
++            hardware, so they can answer the guest's privacy prompts. Don't offer
++            it to agents or other programs that use the VM.
++            """
++    )
++
++    @Option(name: .customLong("socket"), help: "The run's --setup-typing-socket path", completion: .file())
++    var socket: String
++
++    init() {}
++
++    func run() async throws {
++        let text = try SetupSecretInput.readStandardInput(prompt: "Text to type into the VM (not shown): ")
++        // Check here too, so a bad character fails before anything is sent.
++        _ = try GuestKeyboard.keystrokes(for: text, allowing: .setupTyping)
++        let typed = try SetupTypingClient.type(text, socketPath: socket)
++        FileHandle.standardError.write(Data("Typed \(typed) characters into the VM.\n".utf8))
++    }
++}
+diff --git a/libs/lume/src/LumeController.swift b/libs/lume/src/LumeController.swift
+index 48ef074..23fe966 100644
+--- a/libs/lume/src/LumeController.swift
++++ b/libs/lume/src/LumeController.swift
+@@ -1382,7 +1382,8 @@ final class LumeController {
+         vncPolicy: VNCPolicy = .enabled,
+         forwards: [UInt16] = [],
+         telemetryTransport: TelemetryTransport = .cli,
+-        hostSharing: HostSharing = .all
++        hostSharing: HostSharing = .all,
++        setupTypingSocket: String? = nil
+     ) async throws {
+         let normalizedName = normalizeVMName(name: name)
+         let effectiveDisplayMode = displayMode ?? (noDisplay ? .none : .vnc)
+@@ -1546,7 +1547,8 @@ final class LumeController {
+                 clipboard: clipboard,
+                 vncPolicy: vncPolicy,
+                 forwards: forwards,
+-                hostSharing: hostSharing)
++                hostSharing: hostSharing,
++                setupTypingSocketPath: setupTypingSocket)
+             // `run` returns once the guest has stopped, including when it shut
+             // itself down, so the VM no longer runs in this process.
+             SharedVM.shared.removeVM(name: normalizedName, ifSame: vm)
+diff --git a/libs/lume/src/Utils/CommandRegistry.swift b/libs/lume/src/Utils/CommandRegistry.swift
+index b3cddea..9401790 100644
+--- a/libs/lume/src/Utils/CommandRegistry.swift
++++ b/libs/lume/src/Utils/CommandRegistry.swift
+@@ -30,6 +30,7 @@ enum CommandRegistry {
+             Update.self,
+             ReleaseChannelCommand.self,
+             Setup.self,
++            TypeText.self,
+             DumpDocs.self,
+         ]
+     }
+diff --git a/libs/lume/src/VM/GuestKeyboard.swift b/libs/lume/src/VM/GuestKeyboard.swift
+new file mode 100644
+index 0000000..ad716c8
+--- /dev/null
++++ b/libs/lume/src/VM/GuestKeyboard.swift
+@@ -0,0 +1,156 @@
++import Foundation
++
++/// One key press on the VM's keyboard: a key of the US layout (its macOS
++/// virtual key code, which names a position on the keyboard) and whether
++/// Shift is held for it.
++struct GuestKeystroke: Equatable, Sendable {
++    let keyCode: UInt16
++    let shift: Bool
++    /// What the key types on a US layout (what AppKit's key event carries).
++    let character: Character
++}
++
++enum GuestTypingError: LocalizedError, Equatable {
++    case empty
++    case tooLong(Int)
++    case unsupportedCharacters(GuestKeyboard.Characters)
++    case windowNotUp
++    case modifiersHeld
++    case capsLock
++    /// Caps Lock or a modifier key changed while typing, which then stopped.
++    case interrupted(typed: Int, of: Int)
++
++    var errorDescription: String? {
++        switch self {
++        case .empty:
++            return "There's nothing to type."
++        case .tooLong(let limit):
++            return "The text is longer than \(limit) characters."
++        case .unsupportedCharacters(.setupTyping):
++            return "The text has characters this channel doesn't type: it types letters, digits and hyphens."
++        case .unsupportedCharacters(.paste):
++            return "The clipboard has characters Paste can't type: it types one line of printable ASCII text."
++        case .windowNotUp:
++            return "The VM's window isn't open on this Mac."
++        case .modifiersHeld:
++            return "A modifier key (Command, Shift, Option or Control) is still held down on this Mac."
++        case .capsLock:
++            return "Caps Lock is on, so the VM would get the wrong letters."
++        case .interrupted(let typed, let total):
++            return "Typing stopped after \(typed) of \(total) characters: Caps Lock or a modifier key changed on this Mac. Clear what was typed in the VM, then try again."
++        }
++    }
++}
++
++/// The host keyboard's state that matters while typing into a guest.
++struct HostKeyState: Equatable, Sendable {
++    /// Caps Lock is on.
++    var capsLock: Bool
++    /// Command, Shift, Option or Control is held down.
++    var modifierHeld: Bool
++}
++
++/// Turns text into key presses on a US keyboard layout, for typing into a VM
++/// through its window (see NativeVMDisplayPresenter.typeIntoGuest). The guest
++/// must use a US (or ABC) layout. Errors never repeat the text.
++enum GuestKeyboard {
++    /// The characters a caller may type.
++    enum Characters: Equatable, Sendable {
++        /// The setup typing channel: letters, digits and hyphens (a typeable password).
++        case setupTyping
++        /// The window's Paste with VNC off: one line of printable ASCII.
++        case paste
++    }
++
++    /// Longest text typed at once.
++    static let maxCharacters = 512
++
++    static func keystrokes(for text: String, allowing characters: Characters) throws -> [GuestKeystroke] {
++        guard !text.isEmpty else { throw GuestTypingError.empty }
++        guard text.count <= maxCharacters else { throw GuestTypingError.tooLong(maxCharacters) }
++        var keystrokes: [GuestKeystroke] = []
++        keystrokes.reserveCapacity(text.count)
++        for character in text {
++            guard isAllowed(character, characters), let key = usKeys[character] else {
++                throw GuestTypingError.unsupportedCharacters(characters)
++            }
++            keystrokes.append(GuestKeystroke(keyCode: key.code, shift: key.shift, character: character))
++        }
++        return keystrokes
++    }
++
++    /// Types `keystrokes` one at a time with `send`, pausing between them.
++    /// `canType` says whether the window is still there; `hostKeys` reads the
++    /// host keyboard. The host keys are checked before every keystroke: with
++    /// Caps Lock on, or a modifier held, the guest would get other letters or
++    /// shortcuts, so typing stops at once and says how far it got (never what).
++    @MainActor
++    static func type(
++        _ keystrokes: [GuestKeystroke],
++        hostKeys: () -> HostKeyState,
++        canType: () -> Bool,
++        send: (GuestKeystroke) -> Void,
++        pause: () async throws -> Void
++    ) async throws {
++        for (index, keystroke) in keystrokes.enumerated() {
++            let keys = hostKeys()
++            if keys.capsLock || keys.modifierHeld {
++                guard index > 0 else {
++                    throw keys.capsLock ? GuestTypingError.capsLock : GuestTypingError.modifiersHeld
++                }
++                throw GuestTypingError.interrupted(typed: index, of: keystrokes.count)
++            }
++            guard canType() else { throw GuestTypingError.windowNotUp }
++            send(keystroke)
++            try await pause()
++        }
++    }
++
++    /// The text without trailing line breaks, which copying a line often adds.
++    static func droppingTrailingLineBreaks(_ text: String) -> String {
++        var text = text
++        while let last = text.last, last.isNewline {
++            text.removeLast()
++        }
++        return text
++    }
++
++    private static func isAllowed(_ character: Character, _ characters: Characters) -> Bool {
++        guard character.isASCII else { return false }
++        switch characters {
++        case .setupTyping:
++            return character.isLetter || character.isNumber || character == "-"
++        case .paste:
++            return true  // usKeys has printable ASCII only: no tabs or line breaks
++        }
++    }
++
++    /// Printable ASCII on the US layout: macOS virtual key codes (kVK_ANSI_*).
++    private static let usKeys: [Character: (code: UInt16, shift: Bool)] = {
++        var keys: [Character: (code: UInt16, shift: Bool)] = [:]
++        let letters: [(Character, UInt16)] = [
++            ("a", 0), ("s", 1), ("d", 2), ("f", 3), ("h", 4), ("g", 5), ("z", 6), ("x", 7), ("c", 8),
++            ("v", 9), ("b", 11), ("q", 12), ("w", 13), ("e", 14), ("r", 15), ("y", 16), ("t", 17),
++            ("o", 31), ("u", 32), ("i", 34), ("p", 35), ("l", 37), ("j", 38), ("k", 40), ("n", 45),
++            ("m", 46),
++        ]
++        for (letter, code) in letters {
++            keys[letter] = (code, false)
++            keys[Character(letter.uppercased())] = (code, true)
++        }
++        // Each key: its unshifted and shifted characters.
++        let others: [(Character, Character, UInt16)] = [
++            ("1", "!", 18), ("2", "@", 19), ("3", "#", 20), ("4", "$", 21), ("6", "^", 22),
++            ("5", "%", 23), ("=", "+", 24), ("9", "(", 25), ("7", "&", 26), ("-", "_", 27),
++            ("8", "*", 28), ("0", ")", 29), ("]", "}", 30), ("[", "{", 33), ("'", "\"", 39),
++            (";", ":", 41), ("\\", "|", 42), (",", "<", 43), ("/", "?", 44), (".", ">", 47),
++            ("`", "~", 50),
++        ]
++        for (plain, shifted, code) in others {
++            keys[plain] = (code, false)
++            keys[shifted] = (code, true)
++        }
++        keys[" "] = (49, false)
++        return keys
++    }()
++}
+diff --git a/libs/lume/src/VM/SetupTypingSocket.swift b/libs/lume/src/VM/SetupTypingSocket.swift
+new file mode 100644
+index 0000000..9be434b
+--- /dev/null
++++ b/libs/lume/src/VM/SetupTypingSocket.swift
+@@ -0,0 +1,341 @@
++import Darwin
++import Foundation
++
++enum SetupTypingSocketError: LocalizedError {
++    case badPath(String)
++    case unsafeDirectory(String)
++    case inUse(String)
++    case socketFailed(String)
++    case refused(String)
++
++    var errorDescription: String? {
++        switch self {
++        case .badPath(let reason):
++            return "Unusable setup typing socket path: \(reason)."
++        case .unsafeDirectory(let reason):
++            return "The VM's directory can't hold the setup typing socket: \(reason)."
++        case .inUse(let path):
++            return "Something else is already at \(path)."
++        case .socketFailed(let what):
++            return "The setup typing socket failed: \(what) (\(String(cString: strerror(errno))))."
++        case .refused(let reason):
++            return reason
++        }
++    }
++}
++
++/// `run --setup-typing-socket PATH`, for setup only: an owner-only (0600) Unix
++/// socket in the VM's directory. A client (`mcomp-vm type`) connects, sends
++/// text and closes its side; the run types the text into the VM's window as
++/// keyboard input and answers "ok N" or "error: REASON". Connections from
++/// other users are closed unanswered (the peer's uid is checked as well as
++/// the socket's mode). The text is never logged or echoed. The socket goes
++/// away when the run ends.
++///
++/// Keystrokes sent this way look like real hardware to macOS, so whoever can
++/// use the socket can answer the guest's privacy prompts. That's why it
++/// exists only when a run asks for it, and why setup tools should give it to
++/// no one else.
++@MainActor
++final class SetupTypingSocket {
++    typealias Typist = @MainActor @Sendable ([GuestKeystroke]) async throws -> Void
++
++    /// A Unix socket path's limit (sockaddr_un.sun_path, with its NUL).
++    nonisolated static let maxPathBytes = 103
++    /// Longest request read, in bytes.
++    nonisolated static let maxRequestBytes = GuestKeyboard.maxCharacters * 4 + 2
++
++    /// The socket's path, with its folder resolved.
++    let path: String
++    private let expectedUID: uid_t
++    private let typist: Typist
++    private var source: DispatchSourceRead?
++    private var identity: (device: dev_t, inode: ino_t)?
++
++    /// Checks `path` (its folder must be the VM's directory, which must be
++    /// this user's and not writable by others) and returns it resolved.
++    nonisolated static func resolvedPath(_ path: String, vmDirectory: String) throws -> String {
++        guard !path.isEmpty else { throw SetupTypingSocketError.badPath("it's empty") }
++        let url = URL(fileURLWithPath: path)
++        let name = url.lastPathComponent
++        guard !name.isEmpty, name != ".", name != "..", name != "/" else {
++            throw SetupTypingSocketError.badPath("it has no file name")
++        }
++        guard let folder = realpath(url.deletingLastPathComponent().path, nil),
++              let vmFolder = realpath(vmDirectory, nil)
++        else {
++            throw SetupTypingSocketError.badPath("its folder doesn't exist")
++        }
++        let resolvedFolder = String(cString: folder)
++        let resolvedVM = String(cString: vmFolder)
++        free(folder)
++        free(vmFolder)
++        guard resolvedFolder == resolvedVM else {
++            throw SetupTypingSocketError.badPath("it must be in the VM's directory, \(resolvedVM)")
++        }
++        var info = stat()
++        guard lstat(resolvedVM, &info) == 0 else {
++            throw SetupTypingSocketError.unsafeDirectory("it can't be read")
++        }
++        guard info.st_uid == getuid() else {
++            throw SetupTypingSocketError.unsafeDirectory("it belongs to another user")
++        }
++        guard (info.st_mode & 0o022) == 0 else {
++            throw SetupTypingSocketError.unsafeDirectory("others can write to it")
++        }
++        let resolved = resolvedVM + "/" + name
++        guard resolved.utf8.count <= maxPathBytes else {
++            throw SetupTypingSocketError.badPath("it's longer than \(maxPathBytes) bytes")
++        }
++        return resolved
++    }
++
++    init(path: String, vmDirectory: String, expectedUID: uid_t = getuid(), typist: @escaping Typist) throws {
++        self.path = try Self.resolvedPath(path, vmDirectory: vmDirectory)
++        self.expectedUID = expectedUID
++        self.typist = typist
++    }
++
++    func start() throws {
++        try removeStaleSocket()
++        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
++        guard fd >= 0 else { throw SetupTypingSocketError.socketFailed("socket") }
++        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
++        var address = try Self.address(path)
++        // Created owner-only from the start, so no one else can connect in between.
++        let savedMask = umask(0o177)
++        let bound = withUnsafePointer(to: &address) {
++            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
++            }
++        }
++        umask(savedMask)
++        guard bound == 0 else {
++            close(fd)
++            throw SetupTypingSocketError.socketFailed("bind")
++        }
++        var info = stat()
++        guard chmod(path, 0o600) == 0, lstat(path, &info) == 0, listen(fd, 4) == 0 else {
++            close(fd)
++            unlink(path)
++            throw SetupTypingSocketError.socketFailed("listen")
++        }
++        identity = (info.st_dev, info.st_ino)
++        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
++
++        let source = Self.makeSource(listening: fd, expectedUID: expectedUID, typist: typist)
++        self.source = source
++        source.resume()
++        Logger.info("Setup typing socket ready (setup only)", metadata: ["path": path])
++    }
++
++    /// The listener's dispatch source. Its handlers run on the socket's own
++    /// queue, so they're made outside the main actor.
++    nonisolated private static func makeSource(
++        listening fd: Int32, expectedUID: uid_t, typist: @escaping Typist
++    ) -> DispatchSourceRead {
++        let queue = DispatchQueue(label: "io.metavert.mcomp-vm.setup-typing")
++        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
++        source.setEventHandler {
++            while true {
++                let connection = accept(fd, nil, nil)
++                guard connection >= 0 else { break }
++                serve(connection, expectedUID: expectedUID, typist: typist)
++            }
++        }
++        source.setCancelHandler { close(fd) }
++        return source
++    }
++
++    /// Closes the socket and removes its file (if it's still this socket's).
++    func stop() {
++        source?.cancel()
++        source = nil
++        var info = stat()
++        if let identity, lstat(path, &info) == 0, info.st_dev == identity.device,
++           info.st_ino == identity.inode
++        {
++            unlink(path)
++            Logger.info("Setup typing socket removed", metadata: ["path": path])
++        }
++        identity = nil
++    }
++
++    /// A socket left by a run that ended without removing it is replaced;
++    /// anything else at the path, or a socket that answers, is left alone.
++    private func removeStaleSocket() throws {
++        var info = stat()
++        guard lstat(path, &info) == 0 else { return }
++        guard (info.st_mode & S_IFMT) == S_IFSOCK, info.st_uid == getuid() else {
++            throw SetupTypingSocketError.inUse(path)
++        }
++        let probe = socket(AF_UNIX, SOCK_STREAM, 0)
++        guard probe >= 0 else { throw SetupTypingSocketError.socketFailed("socket") }
++        defer { close(probe) }
++        var address = try Self.address(path)
++        let connected = withUnsafePointer(to: &address) {
++            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                connect(probe, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
++            }
++        }
++        guard connected != 0, errno == ECONNREFUSED else {
++            throw SetupTypingSocketError.inUse(path)
++        }
++        unlink(path)
++    }
++
++    nonisolated static func address(_ path: String) throws -> sockaddr_un {
++        var address = sockaddr_un()
++        address.sun_family = sa_family_t(AF_UNIX)
++        let bytes = Array(path.utf8)
++        let capacity = MemoryLayout.size(ofValue: address.sun_path)
++        guard bytes.count < capacity else {
++            throw SetupTypingSocketError.badPath("it's longer than \(capacity - 1) bytes")
++        }
++        withUnsafeMutableBytes(of: &address.sun_path) { buffer in
++            buffer.copyBytes(from: bytes)
++            buffer[bytes.count] = 0
++        }
++        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
++        return address
++    }
++
++    /// Whether the connected peer runs as `expectedUID`.
++    nonisolated static func peerIsExpected(_ connection: Int32, expectedUID: uid_t) -> (Bool, uid_t) {
++        var uid: uid_t = 0
++        var gid: gid_t = 0
++        guard getpeereid(connection, &uid, &gid) == 0 else { return (false, uid_t.max) }
++        return (uid == expectedUID, uid)
++    }
++
++    /// One connection: check the peer, read the text, type it, answer.
++    nonisolated private static func serve(_ connection: Int32, expectedUID: uid_t, typist: @escaping Typist) {
++        defer { close(connection) }
++        _ = fcntl(connection, F_SETFL, fcntl(connection, F_GETFL) & ~O_NONBLOCK)
++        var one: Int32 = 1
++        setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
++        var timeout = timeval(tv_sec: 10, tv_usec: 0)
++        setsockopt(connection, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
++        setsockopt(connection, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
++
++        let (expected, uid) = peerIsExpected(connection, expectedUID: expectedUID)
++        guard expected else {
++            Logger.info("Setup typing: refused a connection from another user", metadata: ["uid": "\(uid)"])
++            return
++        }
++        let reply: String
++        do {
++            let text = try readRequest(connection)
++            let keystrokes = try GuestKeyboard.keystrokes(for: text, allowing: .setupTyping)
++            try runOnMainActor { try await typist(keystrokes) }
++            reply = "ok \(keystrokes.count)\n"
++            Logger.info("Setup typing: typed into the VM")
++        } catch {
++            let reason = error.localizedDescription
++            reply = "error: \(reason)\n"
++            Logger.info("Setup typing: refused", metadata: ["reason": reason])
++        }
++        _ = reply.utf8CString.withUnsafeBufferPointer { buffer in
++            write(connection, buffer.baseAddress, buffer.count - 1)
++        }
++    }
++
++    /// The request: UTF-8 text up to the client's end of stream, without one
++    /// trailing line break.
++    nonisolated static func readRequest(_ connection: Int32) throws -> String {
++        var bytes: [UInt8] = []
++        var buffer = [UInt8](repeating: 0, count: 1024)
++        while true {
++            let n = read(connection, &buffer, buffer.count)
++            if n < 0 && errno == EINTR { continue }
++            guard n >= 0 else {
++                throw SetupTypingSocketError.refused("The request didn't arrive in time.")
++            }
++            if n == 0 { break }
++            bytes += buffer[0..<n]
++            guard bytes.count <= maxRequestBytes else {
++                throw GuestTypingError.tooLong(GuestKeyboard.maxCharacters)
++            }
++        }
++        guard let text = String(bytes: bytes, encoding: .utf8) else {
++            throw GuestTypingError.unsupportedCharacters(.setupTyping)
++        }
++        return text.hasSuffix("\n") ? String(text.dropLast()) : text
++    }
++
++    /// Runs `body` on the main actor and waits for it (from the socket's queue).
++    nonisolated private static func runOnMainActor(
++        _ body: @escaping @MainActor @Sendable () async throws -> Void
++    ) throws {
++        final class Outcome: @unchecked Sendable { var error: Error? }
++        let outcome = Outcome()
++        let done = DispatchSemaphore(value: 0)
++        Task { @MainActor in
++            do { try await body() } catch { outcome.error = error }
++            done.signal()
++        }
++        done.wait()
++        if let error = outcome.error { throw error }
++    }
++}
++
++/// The client side, for `mcomp-vm type`.
++enum SetupTypingClient {
++    /// Sends `text` to the socket at `path` and returns how many characters
++    /// the run typed. The socket must be this user's and owner-only, and the
++    /// process serving it must run as this user.
++    static func type(_ text: String, socketPath path: String) throws -> Int {
++        var info = stat()
++        guard lstat(path, &info) == 0 else {
++            throw SetupTypingSocketError.refused("No setup typing socket at \(path): is the VM running with --setup-typing-socket?")
++        }
++        guard (info.st_mode & S_IFMT) == S_IFSOCK, info.st_uid == getuid(), (info.st_mode & 0o077) == 0 else {
++            throw SetupTypingSocketError.refused("\(path) isn't an owner-only socket of yours.")
++        }
++        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
++        guard fd >= 0 else { throw SetupTypingSocketError.socketFailed("socket") }
++        defer { close(fd) }
++        var one: Int32 = 1
++        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
++        var address = try SetupTypingSocket.address(path)
++        let connected = withUnsafePointer(to: &address) {
++            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
++            }
++        }
++        guard connected == 0 else {
++            throw SetupTypingSocketError.refused("The VM's run isn't answering at \(path).")
++        }
++        guard SetupTypingSocket.peerIsExpected(fd, expectedUID: getuid()).0 else {
++            throw SetupTypingSocketError.refused("The socket at \(path) is served by another user.")
++        }
++        let bytes = Array(text.utf8)
++        var sent = 0
++        while sent < bytes.count {
++            let n = bytes.withUnsafeBufferPointer { write(fd, $0.baseAddress! + sent, $0.count - sent) }
++            if n < 0 && errno == EINTR { continue }
++            guard n > 0 else { throw SetupTypingSocketError.socketFailed("write") }
++            sent += n
++        }
++        shutdown(fd, SHUT_WR)
++        // Typing takes about 25 ms a character.
++        var timeout = timeval(tv_sec: 60, tv_usec: 0)
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
++        var reply: [UInt8] = []
++        var buffer = [UInt8](repeating: 0, count: 512)
++        while reply.count < 4096 {
++            let n = read(fd, &buffer, buffer.count)
++            if n < 0 && errno == EINTR { continue }
++            guard n > 0 else { break }
++            reply += buffer[0..<n]
++        }
++        let answer = String(decoding: reply, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
++        if answer.hasPrefix("ok "), let count = Int(answer.dropFirst(3)) {
++            return count
++        }
++        if answer.hasPrefix("error: ") {
++            throw SetupTypingSocketError.refused(String(answer.dropFirst(7)))
++        }
++        throw SetupTypingSocketError.refused("The VM's run closed the connection without typing.")
++    }
++}
+diff --git a/libs/lume/src/VM/VM.swift b/libs/lume/src/VM/VM.swift
+index 9b23063..9b35357 100644
+--- a/libs/lume/src/VM/VM.swift
++++ b/libs/lume/src/VM/VM.swift
+@@ -1,3 +1,4 @@
++import AppKit
+ import CoreGraphics
+ import Foundation
+ import Virtualization
+@@ -37,6 +38,15 @@ struct VMDirContext {
+     }
+ }
+ 
++/// Copy from the guest in a run with no VNC server.
++enum NoVNCClipboardError: LocalizedError {
++    case copy
++
++    var errorDescription: String? {
++        "Copy VM → Mac sends Command-C through Lume's VNC input, which is off for this run (--vnc disabled)."
++    }
++}
++
+ /// Why the VM window refused to share something with the host.
+ enum HostSharingRefusal: LocalizedError {
+     case clipboard
+@@ -87,6 +97,8 @@ class VM {
+     /// What the run in progress shares with the host (`run --no-share-*`).
+     /// The native window, the clipboard sync and live folder sharing follow it.
+     private var activeHostSharing: HostSharing = .all
++    /// The run's `--setup-typing-socket`, while it runs.
++    private var setupTypingSocket: SetupTypingSocket?
+     /// Host loopback ports carried to the guest over vsock (a run with
+     /// `forwards`), and whether this run's VM has the socket device.
+     private var vsockForwarder: VsockForwarder?
+@@ -245,7 +257,7 @@ class VM {
+         usbMassStoragePaths: [Path]? = nil, additionalDiskPaths: [Path]? = nil,
+         networkMode: NetworkMode? = nil, clipboard: Bool = false,
+         vncPolicy: VNCPolicy = .enabled, forwards: [UInt16] = [],
+-        hostSharing: HostSharing = .all
++        hostSharing: HostSharing = .all, setupTypingSocketPath: String? = nil
+     ) async throws {
+         // Defense in depth: the CLI and the controller reject these combinations
+         // first, but no caller may reach a VNC-dependent path with VNC disabled.
+@@ -337,6 +349,21 @@ class VM {
+ 
+         // Create and configure the VM
+         do {
++            if let setupTypingSocketPath {
++                // Setup only (see SetupTypingSocket). Requests refuse until the
++                // VM's window is open.
++                let socket = try SetupTypingSocket(
++                    path: setupTypingSocketPath, vmDirectory: vmDirContext.dir.dir.path
++                ) { [weak self] keystrokes in
++                    guard let self, let presenter = self.displayPresenter else {
++                        throw GuestTypingError.windowNotUp
++                    }
++                    try await presenter.typeIntoGuest(keystrokes)
++                }
++                try socket.start()
++                setupTypingSocket = socket
++            }
++
+             // Create a lume-config shared directory so the guest can discover
+             // the VNC port/password at boot.  The directory is created empty now
+             // and populated after the VNC server starts (VirtioFS exposes live
+@@ -546,7 +573,8 @@ class VM {
+                 addSharedFolder: addSharedFolder,
+                 copyFilesToGuestDesktop: copyFilesToGuestDesktop,
+                 clipboardSharing: hostSharing.clipboard,
+-                folderSharing: hostSharing.folders
++                folderSharing: hostSharing.folders,
++                pasteTypesText: !vncPolicy.isEnabled
+             )
+             displayContext = context
+             try await presenter.show(context: context)
+@@ -693,6 +721,7 @@ class VM {
+ 
+     private func copyClipboardFromGuest() async throws {
+         guard activeHostSharing.clipboard else { throw HostSharingRefusal.clipboard }
++        guard activeVNCPolicy.isEnabled else { throw NoVNCClipboardError.copy }
+         guard let clipboardWatcher else {
+             throw ClipboardSyncError.unavailable
+         }
+@@ -719,6 +748,10 @@ class VM {
+ 
+     private func pasteClipboardIntoGuest() async throws {
+         guard activeHostSharing.clipboard else { throw HostSharingRefusal.clipboard }
++        if !activeVNCPolicy.isEnabled {
++            try await typeHostClipboardIntoGuest()
++            return
++        }
+         guard let clipboardWatcher else {
+             throw ClipboardSyncError.unavailable
+         }
+@@ -732,6 +765,22 @@ class VM {
+         }
+     }
+ 
++    /// Paste in a run with no VNC server (`--vnc disabled`): Lume's paste
++    /// sends Command-V through its VNC input client, which such a run doesn't
++    /// have, so type the clipboard's text with the window's own keyboard
++    /// instead. Nothing goes onto the guest's pasteboard, and no SSH is needed.
++    private func typeHostClipboardIntoGuest() async throws {
++        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
++            throw ClipboardSyncError.emptyClipboard
++        }
++        let keystrokes = try GuestKeyboard.keystrokes(
++            for: GuestKeyboard.droppingTrailingLineBreaks(text), allowing: .paste)
++        guard let displayPresenter else { throw GuestTypingError.windowNotUp }
++        try await displayPresenter.typeIntoGuest(keystrokes)
++        Logger.info(
++            "Pasted the Mac's clipboard into the VM by typing it", metadata: ["name": vmDirContext.name])
++    }
++
+     private func sendGuestClipboardShortcut(_ character: Character) async throws {
+         try await vncService.connectInputClient()
+         defer { vncService.disconnectInputClient() }
+@@ -970,6 +1019,8 @@ class VM {
+             NativeDisplayAttachService.unregister()
+             nativeAttachRegistered = false
+         }
++        setupTypingSocket?.stop()
++        setupTypingSocket = nil
+         displayPresenter?.hide()
+         displayPresenter = nil
+         displayContext = nil
+diff --git a/libs/lume/src/VM/VMDisplayPresenter.swift b/libs/lume/src/VM/VMDisplayPresenter.swift
+index fc2bae0..f5445bd 100644
+--- a/libs/lume/src/VM/VMDisplayPresenter.swift
++++ b/libs/lume/src/VM/VMDisplayPresenter.swift
+@@ -18,6 +18,8 @@ struct VMDisplayContext {
+     /// False when the run doesn't share folders (`--no-share-folders`): the
+     /// window's Share Folder and file drops refuse and say why.
+     let folderSharing: Bool
++    /// True when Paste types the clipboard's text instead (a run with no VNC server).
++    let pasteTypesText: Bool
+ 
+     init(
+         virtualMachine: VZVirtualMachine?,
+@@ -29,7 +31,8 @@ struct VMDisplayContext {
+         addSharedFolder: (@MainActor (URL, Bool) async throws -> Void)? = nil,
+         copyFilesToGuestDesktop: (@MainActor ([URL]) async throws -> Void)? = nil,
+         clipboardSharing: Bool = true,
+-        folderSharing: Bool = true
++        folderSharing: Bool = true,
++        pasteTypesText: Bool = false
+     ) {
+         self.virtualMachine = virtualMachine
+         self.vncURL = vncURL
+@@ -41,6 +44,7 @@ struct VMDisplayContext {
+         self.copyFilesToGuestDesktop = copyFilesToGuestDesktop
+         self.clipboardSharing = clipboardSharing
+         self.folderSharing = folderSharing
++        self.pasteTypesText = pasteTypesText
+     }
+ }
+ 
+@@ -50,10 +54,16 @@ protocol VMDisplayPresenter: AnyObject {
+     func show(context: VMDisplayContext) async throws
+     func virtualMachineDidStart()
+     func hide()
++    /// Types key presses into the guest through a window on this Mac, as its
++    /// keyboard would. Refuses when no window is open.
++    func typeIntoGuest(_ keystrokes: [GuestKeystroke]) async throws
+ }
+ 
+ extension VMDisplayPresenter {
+     func virtualMachineDidStart() {}
++    func typeIntoGuest(_ keystrokes: [GuestKeystroke]) async throws {
++        throw GuestTypingError.windowNotUp
++    }
+ }
+ 
+ @MainActor
+@@ -233,6 +243,7 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
+     private var copyFilesToGuestDesktopAction: (@MainActor ([URL]) async throws -> Void)?
+     private var clipboardSharing = true
+     private var folderSharing = true
++    private var pasteTypesText = false
+     private var fileDropTask: Task<Void, Never>?
+     private var fileDropInProgress = false
+     private var clipboardActionTask: Task<Void, Never>?
+@@ -257,6 +268,7 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
+         copyFilesToGuestDesktopAction = context.copyFilesToGuestDesktop
+         clipboardSharing = context.clipboardSharing
+         folderSharing = context.folderSharing
++        pasteTypesText = context.pasteTypesText
+ 
+         let application = NSApplication.shared
+         if application.activationPolicy() != .regular {
+@@ -711,7 +723,9 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
+             return
+         }
+         guard beginClipboardAction() else { return }
+-        showOverlay("Paste Mac → VM: syncing clipboard…", automaticallyHides: false)
++        showOverlay(
++            pasteTypesText ? "Paste Mac → VM: typing the clipboard's text…" : "Paste Mac → VM: syncing clipboard…",
++            automaticallyHides: false)
+         clipboardActionTask = Task { @MainActor [weak self] in
+             guard let self else { return }
+             defer {
+@@ -735,6 +749,75 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
+         }
+     }
+ 
++    /// Types into the guest through this window's view: each key press goes
++    /// to VZVirtualMachineView as a key event, which the VM receives from its
++    /// USB keyboard. No VNC, no network. Refuses unless the window is open.
++    func typeIntoGuest(_ keystrokes: [GuestKeystroke]) async throws {
++        guard let window, window.isVisible, !window.isMiniaturized,
++              let view = machineView, view.virtualMachine != nil
++        else {
++            throw GuestTypingError.windowNotUp
++        }
++        // The Command-V that started a paste may still be held: the guest has
++        // seen Command go down, so typing now would send Command-letters.
++        let deadline = Date().addingTimeInterval(3)
++        let modifiers: NSEvent.ModifierFlags = [.command, .shift, .option, .control]
++        while !NSEvent.modifierFlags.intersection(modifiers).isEmpty {
++            guard Date() < deadline else { throw GuestTypingError.modifiersHeld }
++            try await Task.sleep(for: .milliseconds(50))
++        }
++
++        // VZVirtualMachineView tells which modifier key changed from the
++        // device-dependent bits as well: with .shift alone, the guest never
++        // sees Shift go down. 0x2 is NX_DEVICELSHIFTKEYMASK (the left Shift).
++        let shift = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.shift.rawValue | 0x2)
++        try await GuestKeyboard.type(
++            keystrokes,
++            hostKeys: {
++                let flags = NSEvent.modifierFlags
++                return HostKeyState(
++                    capsLock: flags.contains(.capsLock),
++                    modifierHeld: !flags.intersection(modifiers).isEmpty)
++            },
++            canType: { [weak self] in
++                guard let self else { return false }
++                return self.window === window && window.isVisible && self.machineView === view
++                    && view.virtualMachine != nil
++            },
++            send: { [weak self] keystroke in
++                guard let self else { return }
++                let flags: NSEvent.ModifierFlags = keystroke.shift ? shift : []
++                if keystroke.shift {
++                    sendKeyEvent(.flagsChanged, keyCode: 56, flags: shift, to: view, in: window)
++                }
++                sendKeyEvent(.keyDown, keyCode: keystroke.keyCode, flags: flags,
++                             characters: String(keystroke.character), to: view, in: window)
++                sendKeyEvent(.keyUp, keyCode: keystroke.keyCode, flags: flags,
++                             characters: String(keystroke.character), to: view, in: window)
++                if keystroke.shift {
++                    sendKeyEvent(.flagsChanged, keyCode: 56, flags: [], to: view, in: window)
++                }
++            },
++            pause: { try await Task.sleep(for: .milliseconds(25)) })
++    }
++
++    private func sendKeyEvent(
++        _ type: NSEvent.EventType, keyCode: UInt16, flags: NSEvent.ModifierFlags,
++        characters: String = "", to view: NativeVirtualMachineView, in window: NSWindow
++    ) {
++        guard let event = NSEvent.keyEvent(
++            with: type, location: .zero, modifierFlags: flags,
++            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
++            context: nil, characters: characters,
++            charactersIgnoringModifiers: characters.lowercased(), isARepeat: false, keyCode: keyCode)
++        else { return }
++        switch type {
++        case .keyDown: view.keyDown(with: event)
++        case .keyUp: view.keyUp(with: event)
++        default: view.flagsChanged(with: event)
++        }
++    }
++
+     private func beginClipboardAction() -> Bool {
+         guard !clipboardActionInProgress else {
+             showOverlay("Clipboard transfer already in progress")
+diff --git a/libs/lume/tests/Mocks/MockVM.swift b/libs/lume/tests/Mocks/MockVM.swift
+index 578121a..1c072db 100644
+--- a/libs/lume/tests/Mocks/MockVM.swift
++++ b/libs/lume/tests/Mocks/MockVM.swift
+@@ -27,7 +27,7 @@ class MockVM: VM {
+         usbMassStoragePaths: [Path]? = nil, additionalDiskPaths: [Path]? = nil,
+         networkMode: NetworkMode? = nil, clipboard: Bool = false,
+         vncPolicy: VNCPolicy = .enabled, forwards: [UInt16] = [],
+-        hostSharing: HostSharing = .all
++        hostSharing: HostSharing = .all, setupTypingSocketPath: String? = nil
+     ) async throws {
+         mockIsRunning = true
+         try await super.run(
+@@ -36,7 +36,8 @@ class MockVM: VM {
+             usbMassStoragePaths: usbMassStoragePaths,
+             additionalDiskPaths: additionalDiskPaths,
+             networkMode: networkMode, clipboard: clipboard,
+-            vncPolicy: vncPolicy, forwards: forwards, hostSharing: hostSharing
++            vncPolicy: vncPolicy, forwards: forwards, hostSharing: hostSharing,
++            setupTypingSocketPath: setupTypingSocketPath
+         )
+     }
+ 
+diff --git a/libs/lume/tests/SetupHelpTests.swift b/libs/lume/tests/SetupHelpTests.swift
+new file mode 100644
+index 0000000..9db1263
+--- /dev/null
++++ b/libs/lume/tests/SetupHelpTests.swift
+@@ -0,0 +1,219 @@
++import Darwin
++import Foundation
++import Testing
++
++@testable import lume
++
++/// A short, owner-only folder that stands in for a VM's directory (Unix
++/// socket paths are limited to 103 bytes).
++private func makeVMDirectory() throws -> String {
++    var template = Array("/tmp/mcvm-test.XXXXXX".utf8CString)
++    guard let made = mkdtemp(&template) else { throw POSIXError(.EIO) }
++    let path = String(cString: made)
++    chmod(path, 0o700)
++    return path
++}
++
++/// Collects what the socket would type.
++@MainActor
++private final class RecordingTypist {
++    var typed: [[GuestKeystroke]] = []
++}
++
++@MainActor
++@Suite("Setup help: paste with VNC off, and the setup typing channel")
++struct SetupHelpTests {
++    @Test("letters, digits and hyphens map to US keys, with Shift for capitals")
++    func setupTypingKeys() throws {
++        let keys = try GuestKeyboard.keystrokes(for: "Pa-9z", allowing: .setupTyping)
++        #expect(keys == [
++            GuestKeystroke(keyCode: 35, shift: true, character: "P"),
++            GuestKeystroke(keyCode: 0, shift: false, character: "a"),
++            GuestKeystroke(keyCode: 27, shift: false, character: "-"),
++            GuestKeystroke(keyCode: 25, shift: false, character: "9"),
++            GuestKeystroke(keyCode: 6, shift: false, character: "z"),
++        ])
++    }
++
++    @Test("the typing channel refuses anything else, without repeating the text")
++    func setupTypingRefusals() {
++        for text in ["has space", "under_score", "dot.", "é-accent", "line\nbreak", "tab\t", ""] {
++            do {
++                _ = try GuestKeyboard.keystrokes(for: text, allowing: .setupTyping)
++                Issue.record("typed a refused text")
++            } catch {
++                if !text.isEmpty { #expect(!error.localizedDescription.contains(text)) }
++            }
++        }
++        #expect(throws: GuestTypingError.tooLong(GuestKeyboard.maxCharacters)) {
++            _ = try GuestKeyboard.keystrokes(
++                for: String(repeating: "a", count: GuestKeyboard.maxCharacters + 1), allowing: .setupTyping)
++        }
++    }
++
++    @Test("paste types one line of printable ASCII")
++    func pasteKeys() throws {
++        let keys = try GuestKeyboard.keystrokes(for: "Hi, you! ~{x}", allowing: .paste)
++        #expect(keys.count == 13)
++        #expect(keys[2] == GuestKeystroke(keyCode: 43, shift: false, character: ","))
++        #expect(keys[3] == GuestKeystroke(keyCode: 49, shift: false, character: " "))
++        #expect(keys[7] == GuestKeystroke(keyCode: 18, shift: true, character: "!"))
++        #expect(keys[9] == GuestKeystroke(keyCode: 50, shift: true, character: "~"))
++        #expect(keys[10] == GuestKeystroke(keyCode: 33, shift: true, character: "{"))
++        for text in ["two\nlines", "tab\there", "naïve"] {
++            #expect(throws: GuestTypingError.unsupportedCharacters(.paste)) {
++                _ = try GuestKeyboard.keystrokes(for: text, allowing: .paste)
++            }
++        }
++        #expect(GuestKeyboard.droppingTrailingLineBreaks("copied line\r\n\n") == "copied line")
++    }
++
++    @Test("run --setup-typing-socket takes a path; type needs --socket")
++    func commandLine() throws {
++        let run = try #require(
++            try Lume.parseAsRoot(["run", "vm", "--setup-typing-socket", "/tmp/x/typing.sock"]) as? Run)
++        #expect(run.setupTypingSocket == "/tmp/x/typing.sock")
++        let stock = try #require(try Lume.parseAsRoot(["run", "vm"]) as? Run)
++        #expect(stock.setupTypingSocket == nil)
++        #expect(throws: Error.self) { _ = try Lume.parseAsRoot(["run", "vm", "--setup-typing-socket", ""]) }
++        let type = try #require(try Lume.parseAsRoot(["type", "--socket", "/tmp/x/typing.sock"]) as? TypeText)
++        #expect(type.socket == "/tmp/x/typing.sock")
++        #expect(throws: Error.self) { _ = try Lume.parseAsRoot(["type"]) }
++    }
++
++    @Test("the socket must be in the VM's directory, which must be the user's own")
++    func socketPathRules() throws {
++        let vm = try makeVMDirectory()
++        defer { rmdir(vm) }
++        #expect(try SetupTypingSocket.resolvedPath(vm + "/typing.sock", vmDirectory: vm).hasSuffix("/typing.sock"))
++        #expect(throws: Error.self) { _ = try SetupTypingSocket.resolvedPath("/tmp/typing.sock", vmDirectory: vm) }
++        #expect(throws: Error.self) {
++            _ = try SetupTypingSocket.resolvedPath(vm + "/" + String(repeating: "s", count: 120), vmDirectory: vm)
++        }
++        chmod(vm, 0o777)
++        #expect(throws: Error.self) { _ = try SetupTypingSocket.resolvedPath(vm + "/typing.sock", vmDirectory: vm) }
++        chmod(vm, 0o700)
++    }
++
++    @Test("the socket is owner-only, types what its owner sends, and goes away at stop")
++    func socketRoundTrip() async throws {
++        let vm = try makeVMDirectory()
++        defer { rmdir(vm) }
++        let recorder = RecordingTypist()
++        let socket = try SetupTypingSocket(path: vm + "/typing.sock", vmDirectory: vm) { keys in
++            recorder.typed.append(keys)
++        }
++        try socket.start()
++        var info = stat()
++        #expect(lstat(socket.path, &info) == 0)
++        #expect((info.st_mode & S_IFMT) == S_IFSOCK)
++        #expect((info.st_mode & 0o777) == 0o600)
++
++        let path = socket.path
++        let typed = try await Task.detached { try SetupTypingClient.type("Abc-123", socketPath: path) }.value
++        #expect(typed == 7)
++        #expect(recorder.typed.count == 1)
++        #expect(recorder.typed.first?.map(\.character) == Array("Abc-123"))
++
++        // Characters outside the channel's set are refused by the run, too.
++        await #expect(throws: Error.self) {
++            try await Task.detached { _ = try SetupTypingClient.type("a b", socketPath: path) }.value
++        }
++        #expect(recorder.typed.count == 1)
++
++        socket.stop()
++        #expect(lstat(path, &info) != 0)
++    }
++
++    @Test("connections from another user are closed unanswered")
++    func socketChecksPeerUID() async throws {
++        let vm = try makeVMDirectory()
++        defer { rmdir(vm) }
++        let recorder = RecordingTypist()
++        // A run that only accepts some other uid sees this test as a stranger.
++        let socket = try SetupTypingSocket(
++            path: vm + "/typing.sock", vmDirectory: vm, expectedUID: getuid() &+ 1
++        ) { keys in
++            recorder.typed.append(keys)
++        }
++        try socket.start()
++        defer { socket.stop() }
++        let path = socket.path
++        await #expect(throws: Error.self) {
++            try await Task.detached { _ = try SetupTypingClient.type("abc", socketPath: path) }.value
++        }
++        #expect(recorder.typed.isEmpty)
++        var pair: [Int32] = [0, 0]
++        #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
++        defer { close(pair[0]); close(pair[1]) }
++        #expect(SetupTypingSocket.peerIsExpected(pair[0], expectedUID: getuid()).0)
++        #expect(!SetupTypingSocket.peerIsExpected(pair[0], expectedUID: getuid() &+ 1).0)
++    }
++
++    @Test("a stale socket is replaced; anything else at the path is left alone")
++    func socketPathOccupied() throws {
++        let vm = try makeVMDirectory()
++        defer { rmdir(vm) }
++        let file = vm + "/typing.sock"
++        FileManager.default.createFile(atPath: file, contents: Data("x".utf8))
++        let blocked = try SetupTypingSocket(path: file, vmDirectory: vm) { _ in }
++        #expect(throws: Error.self) { try blocked.start() }
++        unlink(file)
++
++        // A socket file nobody serves (a run that ended without cleaning up).
++        let stale = socket(AF_UNIX, SOCK_STREAM, 0)
++        var address = try SetupTypingSocket.address(file)
++        _ = withUnsafePointer(to: &address) {
++            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                bind(stale, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
++            }
++        }
++        close(stale)
++        let fresh = try SetupTypingSocket(path: file, vmDirectory: vm) { _ in }
++        try fresh.start()
++        fresh.stop()
++        var info = stat()
++        #expect(lstat(file, &info) != 0)
++    }
++
++    @Test("with no window, typing refuses")
++    func noWindowRefuses() async {
++        await #expect(throws: GuestTypingError.windowNotUp) {
++            try await NoDisplayPresenter().typeIntoGuest([GuestKeystroke(keyCode: 0, shift: false, character: "a")])
++        }
++    }
++}
++
++// MARK: - Review fixes (PR #2)
++
++@MainActor
++@Suite("Typing stops when the host keyboard changes")
++struct TypingHostKeysTests {
++    final class Sent { var keys: [GuestKeystroke] = []; var reads = 0 }
++
++    @Test("[review 6] Caps Lock or a modifier key changing mid-typing stops it at once, without the text")
++    func stopsWhenHostKeysChange() async throws {
++        let text = "Secret-Typed-Text"
++        let keys = try GuestKeyboard.keystrokes(for: text, allowing: .setupTyping)
++        for change in [HostKeyState(capsLock: true, modifierHeld: false), HostKeyState(capsLock: false, modifierHeld: true)] {
++            let sent = Sent()
++            do {
++                try await GuestKeyboard.type(
++                    keys,
++                    hostKeys: {
++                        // Normal for the first three keystrokes, then the change.
++                        defer { sent.reads += 1 }
++                        return sent.keys.count < 3 ? HostKeyState(capsLock: false, modifierHeld: false) : change
++                    },
++                    canType: { true },
++                    send: { sent.keys.append($0) },
++                    pause: {})
++                Issue.record("typing went on after the host keys changed")
++            } catch {
++                #expect(!error.localizedDescription.contains(text))
++                #expect(error.localizedDescription.contains("3"))
++            }
++            #expect(sent.keys.count == 3)
++        }
++    }
++}

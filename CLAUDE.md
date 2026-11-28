@@ -10,11 +10,34 @@ release plus patches:
   into a temporary folder, applies `patches/`, builds and signs. Every change
   to Lume is a patch in `patches/`; never vendor or copy Lume's source into
   this repository.
-- It changes two things. `0001` adds `run --no-share-clipboard`,
-  `--no-share-audio`, `--no-share-rosetta` and `--no-host-sharing` (Lume's
-  default sharing is unchanged). `0002` makes the binary show its own name
-  and version: `mcomp-vm` in usage lines, help and the VM window's title,
-  and `--version` = `<Lume version>-mcomp.<revision>`.
+- What the patches change (Lume's defaults stay as they are without the new
+  flags):
+  - `0001`: `run --no-share-clipboard`, `--no-share-audio`,
+    `--no-share-rosetta` and `--no-host-sharing`.
+  - `0002`: the binary shows its own name and version: `mcomp-vm` in usage
+    lines, help and the VM window's title, and `--version` =
+    `<Lume version>-mcomp.<revision>`.
+  - `0003`: `run --no-share-folders` (and `--no-host-sharing` now includes
+    it), and the native window follows the sharing flags: no clipboard sync
+    and refusing Copy/Paste without clipboard sharing, no live-share device
+    and refusing Share Folder and file drops without folder sharing. The SSH
+    clipboard sync doesn't start behind a network gateway. `--clipboard`
+    with `--no-share-clipboard` is refused.
+  - `0004`: `create --isolated-install` (the macOS installer gets no network
+    device and no host sharing) and `setup --no-boot` (the offline patch
+    only: the admin's password from stdin or an owner-only file, an overlay
+    folder, and `--first-login-script`, a script written on the host that
+    the setup tooling runs as root at the admin's first login to give the
+    files it wrote their owners).
+  - `0005`: setup help for runs with `--vnc disabled`: the window's Paste
+    types the clipboard's text through the view, and `run
+    --setup-typing-socket PATH` with `mcomp-vm type --socket PATH` types
+    stdin into the window. Both send key events to VZVirtualMachineView
+    in-process; no VNC server, no network.
+  - `0006`: network mode "none" (`create --network none`,
+    `set --network`, stored by `create --isolated-install`): a run of such
+    a VM without `--network` is refused, so it never falls back to NAT.
+    `run --network none` is refused.
 - Everything else stays Lume's, and users depend on it: the `~/.lume` VM
   storage, the settings file (`~/.config/lume/config.yaml`), the `LUME_*`
   environment variables, the `lume serve` API, `Lume.Version.current` (the
@@ -56,12 +79,14 @@ doesn't run Lume's whole suite: some of those tests use the real
 the whole suite only on a Mac whose Lume setup you can afford to disturb.
 
 `build.sh` already fails unless `--version` is exactly
-`$LUME_VERSION-mcomp.$MCOMP_REVISION` and `run --help` lists
-`--no-host-sharing`. To look at the binary yourself (all read-only):
+`$LUME_VERSION-mcomp.$MCOMP_REVISION`, `run --help` lists
+`--no-host-sharing`, `--no-share-folders` and `--setup-typing-socket`,
+`create --help` lists `--isolated-install`, `setup --help` lists `--no-boot`,
+`set --help` lists `--network` and `type --help` runs. To look at the binary yourself (all read-only):
 
 ```bash
 export LUME_TELEMETRY_ENABLED=0
-dist/mcomp-vm/lume --version        # 0.7.2-mcomp.2
+dist/mcomp-vm/lume --version        # 0.7.2-mcomp.3
 dist/mcomp-vm/lume run --help       # banner, "USAGE: mcomp-vm run ...", the --no-share-* flags
 dist/mcomp-vm/lume ls               # lists the VMs in ~/.lume
 cat dist/mcomp-vm/BUILD_INFO
@@ -87,6 +112,37 @@ git -C "$W" format-patch -1 --stdout --no-signature <commit> \
 
 Patch commits are authored `Metavert LLC <jon@metavert.io>`, with a subject
 and a short body saying what changes and what doesn't.
+
+Things that bit before:
+- Lume builds in the Swift 6 language mode. A closure made inside a
+  `@MainActor` method (a `DispatchSource` handler, say) is main-actor
+  isolated, and the runtime traps (SIGTRAP) when it runs on another queue.
+  Build such handlers in a `nonisolated static` function.
+- `VZVirtualMachineView` reads a modifier key's state from the
+  device-dependent bits of a `flagsChanged` event as well: a synthesized
+  Shift needs `NX_DEVICELSHIFTKEYMASK` (0x2) next to `.shift`, or the guest
+  never sees it.
+- The typing path can only be tested with a VM whose window is open;
+  `swift test` covers the key map, the socket and its checks, not the view.
+- Files written to a guest's disk from the host belong to uid 99, which
+  macOS shows every user but root as their own, and the guest won't run
+  them as root: launchd refuses such a LaunchDaemon ("bad
+  ownership/permissions") and macOS 27.2.1 runs no login hooks. Owners have
+  to be fixed by root inside the guest, which is why `setup --no-boot`
+  writes a first-login script on the host.
+- Root over SSH can't change the privacy-protected folders in a home
+  (Desktop, Documents, Downloads: "Operation not permitted"; sshd has no
+  Full Disk Access), so `--no-boot` doesn't create them.
+- Compare file paths, not `URL`s: two URLs of one folder can differ by a
+  trailing slash (that once left new no-boot folders at 0755).
+- The Data volume is case-insensitive and normalization-insensitive APFS:
+  "users" and "U\u{017F}ers" (a long s) both open `/Users`. Compare guest
+  names with `MacOSOfflineSetupPatcher.volumeFolded`.
+- "Is the VM stopped?" means the run lock on its config file is free;
+  `isRunning` guesses from DHCP leases and ping.
+- A fresh disk's `/private/var/db/dslocal/nodes/Default` has no search bit
+  (`drw-------`): nothing under it is visible from the host until
+  `ensureDirectoryExecutable` runs.
 
 ## Moving to a new Lume release
 
@@ -127,6 +183,18 @@ this repository's `install.sh`.
   metacomputer's own Lume pins should move too.
 - Never move or delete a pushed tag: every installer pinned to it would
   refuse the new commit. Fix forward with a new revision.
+- metacomputer's macOS setup relies on `create --isolated-install`,
+  `setup --no-boot` (`--admin-password-file`, `--overlay`,
+  `--first-login-script` and the script's
+  `/var/db/mcomp-vm/first-login.done`), `run --no-share-folders`,
+  `run --setup-typing-socket` and `type --socket`. Runs that list the
+  devices one by one need `--no-share-folders` to keep folders off.
+- A macOS VM made with `--isolated-install` is stored with network "none":
+  every run, including metacomputer's, must pass `--network`. Keep a run
+  without it refused; never default it back to NAT.
+- The typing channel is for setup only: keystrokes through it look like real
+  hardware to macOS. Never expose it through `serve`, the MCP server or any
+  other API, and never start a socket unless a run asks for one.
 - metacomputer relies on these, so keep them working: `BUILD_INFO`'s
   `upstream=lume-v<version> <commit>` line; `run --help` listing
   `--no-host-sharing`; `--version` output containing the Lume version

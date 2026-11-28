@@ -1,0 +1,589 @@
+From: Metavert LLC <jon@metavert.io>
+Subject: [PATCH] lume run: the VM window honours the sharing flags; --no-share-folders
+
+A run's sharing flags now reach the native window too:
+- --no-share-clipboard: no clipboard sync starts (native display
+  included), and the window's Copy and Paste refuse and say why;
+  Command-C and Command-V go to the guest unchanged.
+- --no-share-folders (new; --no-host-sharing includes it): no live-share
+  device for macOS guests, and the window's Share Folder and file drops
+  refuse. Folders named with --shared-dir are still shared.
+- --clipboard (SSH sync) with --no-share-clipboard is refused.
+- The SSH clipboard sync doesn't start for a guest behind a network
+  gateway: it looks the guest up in vmnet's leases, which such a guest
+  isn't in.
+Defaults are unchanged: without these flags the window shares as before.
+---
+ libs/lume/src/Commands/Run.swift              | 15 +++-
+ libs/lume/src/VM/VM.swift                     | 83 +++++++++++++++---
+ libs/lume/src/VM/VMDisplayPresenter.swift     | 46 +++++++++-
+ .../VMVirtualizationService.swift             | 60 ++++++++-----
+ libs/lume/tests/HostSharingTests.swift        | 11 ++-
+ .../lume/tests/NativeWindowSharingTests.swift | 85 +++++++++++++++++++
+ 6 files changed, 261 insertions(+), 39 deletions(-)
+ create mode 100644 libs/lume/tests/NativeWindowSharingTests.swift
+
+diff --git a/libs/lume/src/Commands/Run.swift b/libs/lume/src/Commands/Run.swift
+index c09e243..92a811b 100644
+--- a/libs/lume/src/Commands/Run.swift
++++ b/libs/lume/src/Commands/Run.swift
+@@ -127,16 +127,23 @@ struct Run: AsyncParsableCommand {
+         help: "Linux guests: share Rosetta for running x86-64 binaries (default: on when installed).")
+     var shareRosetta: Bool = true
+ 
++    @Flag(
++        inversion: .prefixedNo,
++        help: "Let the VM window share host folders while the VM runs: Share Folder, file drops and (macOS) the live-share device (default: on). Folders named with --shared-dir are shared either way.")
++    var shareFolders: Bool = true
++
+     @Flag(
+         name: .customLong("no-host-sharing"),
+-        help: "Isolate the guest from the host: --no-share-clipboard --no-share-audio --no-share-rosetta.")
++        help: "Isolate the guest from the host: --no-share-clipboard --no-share-audio --no-share-rosetta --no-share-folders.")
+     var noHostSharing: Bool = false
+ 
+     /// What the guest shares with the host: everything unless turned off.
+     var hostSharing: HostSharing {
+         noHostSharing
+             ? .none
+-            : HostSharing(clipboard: shareClipboard, audio: shareAudio, rosetta: shareRosetta)
++            : HostSharing(
++                clipboard: shareClipboard, audio: shareAudio, rosetta: shareRosetta,
++                folders: shareFolders)
+     }
+ 
+     private var parsedNetworkMode: NetworkMode? {
+@@ -212,6 +219,10 @@ struct Run: AsyncParsableCommand {
+             throw ValidationError(
+                 "'--vnc disabled' starts no VNC server, so it cannot be combined with '\(option)'.")
+         }
++        if clipboard && !hostSharing.clipboard {
++            throw ValidationError(
++                "'--clipboard' turns on clipboard sync, which '--no-share-clipboard' (or '--no-host-sharing') turns off: use one or the other.")
++        }
+     }
+ 
+     @MainActor
+diff --git a/libs/lume/src/VM/VM.swift b/libs/lume/src/VM/VM.swift
+index da78f73..3d97710 100644
+--- a/libs/lume/src/VM/VM.swift
++++ b/libs/lume/src/VM/VM.swift
+@@ -37,6 +37,21 @@ struct VMDirContext {
+     }
+ }
+ 
++/// Why the VM window refused to share something with the host.
++enum HostSharingRefusal: LocalizedError {
++    case clipboard
++    case folders
++
++    var errorDescription: String? {
++        switch self {
++        case .clipboard:
++            return "Clipboard sharing is off for this VM (--no-share-clipboard)."
++        case .folders:
++            return "Folder sharing is off for this VM (--no-share-folders)."
++        }
++    }
++}
++
+ // MARK: - Base VM Class
+ 
+ /// Base class for virtual machine implementations
+@@ -66,6 +81,9 @@ class VM {
+     /// because a VNC-disabled session's marker is not owned by `vncService`.
+     private var activeVNCPolicy: VNCPolicy = .enabled
+     private var activeNoVNCSession: VNCSession?
++    /// What the run in progress shares with the host (`run --no-share-*`).
++    /// The native window, the clipboard sync and live folder sharing follow it.
++    private var activeHostSharing: HostSharing = .all
+     /// Host loopback ports carried to the guest over vsock (a run with
+     /// `forwards`), and whether this run's VM has the socket device.
+     private var vsockForwarder: VsockForwarder?
+@@ -301,6 +319,7 @@ class VM {
+         activeVNCPolicy = vncPolicy
+         activeNoVNCSession = nil
+         activeSharedDirectories = sharedDirectories
++        activeHostSharing = hostSharing
+ 
+         Logger.info(
+             "Running VM with configuration",
+@@ -472,37 +491,59 @@ class VM {
+             ) {
+                 await startClipboardWatcherIfNeeded()
+             }
++            if !hostSharing.folders {
++                Logger.info(
++                    "Folder sharing is off for this run: no live-share device; the window's Share Folder and file drops refuse",
++                    metadata: ["name": vmDirContext.name])
++            }
+ 
+             if displayMode == .vnc {
+                 await waitForVisibleFramebufferBeforeOpeningClient()
+             }
+             // Attach VZVirtualMachineView only once the guest has entered its live state.
+             // Attaching a native view to a stopped VM can leave its display black.
+-            let context = VMDisplayContext(
+-                virtualMachine: service.displayVirtualMachine,
+-                vncURL: vncInfo,
+-                resolution: vmDirContext.config.display,
+-                vmName: vmDirContext.name,
+-                copyFromGuest: { [weak self] in
++            // A run that doesn't share the clipboard or folders gives the window
++            // no action for them at all: its Copy, Paste, Share Folder and file
++            // drops refuse, and Command-C/Command-V go to the guest unchanged.
++            var copyFromGuest: (@MainActor () async throws -> Void)?
++            var pasteIntoGuest: (@MainActor () async throws -> Void)?
++            if hostSharing.clipboard {
++                copyFromGuest = { [weak self] in
+                     guard let self else { throw ClipboardSyncError.unavailable }
+                     try await self.copyClipboardFromGuest()
+-                },
+-                pasteIntoGuest: { [weak self] in
++                }
++                pasteIntoGuest = { [weak self] in
+                     guard let self else { throw ClipboardSyncError.unavailable }
+                     try await self.pasteClipboardIntoGuest()
+-                },
+-                addSharedFolder: { [weak self] url, readOnly in
++                }
++            }
++            var addSharedFolder: (@MainActor (URL, Bool) async throws -> Void)?
++            var copyFilesToGuestDesktop: (@MainActor ([URL]) async throws -> Void)?
++            if hostSharing.folders {
++                addSharedFolder = { [weak self] url, readOnly in
+                     guard let self else {
+                         throw VMError.internalError("The VM session is no longer available")
+                     }
+                     try await self.addSharedFolder(url, readOnly: readOnly)
+-                },
+-                copyFilesToGuestDesktop: { [weak self] urls in
++                }
++                copyFilesToGuestDesktop = { [weak self] urls in
+                     guard let self else {
+                         throw VMError.internalError("The VM session is no longer available")
+                     }
+                     try await self.copyFilesToGuestDesktop(urls)
+                 }
++            }
++            let context = VMDisplayContext(
++                virtualMachine: service.displayVirtualMachine,
++                vncURL: vncInfo,
++                resolution: vmDirContext.config.display,
++                vmName: vmDirContext.name,
++                copyFromGuest: copyFromGuest,
++                pasteIntoGuest: pasteIntoGuest,
++                addSharedFolder: addSharedFolder,
++                copyFilesToGuestDesktop: copyFilesToGuestDesktop,
++                clipboardSharing: hostSharing.clipboard,
++                folderSharing: hostSharing.folders
+             )
+             displayContext = context
+             try await presenter.show(context: context)
+@@ -602,6 +643,20 @@ class VM {
+ 
+     private func startClipboardWatcherIfNeeded() async {
+         guard clipboardWatcher == nil else { return }
++        guard activeHostSharing.clipboard else {
++            Logger.info(
++                "Clipboard sync not started: clipboard sharing is off for this run",
++                metadata: ["name": vmDirContext.name])
++            return
++        }
++        // The sync reaches the guest over SSH at its address in vmnet's leases,
++        // which a guest behind a gateway doesn't have.
++        if activeNetworkMode?.gatewayControlSocket != nil {
++            Logger.info(
++                "Clipboard sync over SSH not started: the guest is behind a network gateway",
++                metadata: ["name": vmDirContext.name])
++            return
++        }
+         let watcher = ClipboardWatcher(
+             vmName: vmDirContext.name,
+             storage: vmDirContext.storage,
+@@ -634,6 +689,7 @@ class VM {
+     }
+ 
+     private func copyClipboardFromGuest() async throws {
++        guard activeHostSharing.clipboard else { throw HostSharingRefusal.clipboard }
+         guard let clipboardWatcher else {
+             throw ClipboardSyncError.unavailable
+         }
+@@ -659,6 +715,7 @@ class VM {
+     }
+ 
+     private func pasteClipboardIntoGuest() async throws {
++        guard activeHostSharing.clipboard else { throw HostSharingRefusal.clipboard }
+         guard let clipboardWatcher else {
+             throw ClipboardSyncError.unavailable
+         }
+@@ -679,6 +736,7 @@ class VM {
+     }
+ 
+     private func addSharedFolder(_ url: URL, readOnly: Bool) async throws {
++        guard activeHostSharing.folders else { throw HostSharingRefusal.folders }
+         var isDirectory: ObjCBool = false
+         guard url.isFileURL,
+               FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+@@ -723,6 +781,7 @@ class VM {
+     }
+ 
+     private func copyFilesToGuestDesktop(_ urls: [URL]) async throws {
++        guard activeHostSharing.folders else { throw HostSharingRefusal.folders }
+         guard !urls.isEmpty else {
+             throw VMError.internalError("Drop at least one file or folder")
+         }
+diff --git a/libs/lume/src/VM/VMDisplayPresenter.swift b/libs/lume/src/VM/VMDisplayPresenter.swift
+index 8737fcb..fc2bae0 100644
+--- a/libs/lume/src/VM/VMDisplayPresenter.swift
++++ b/libs/lume/src/VM/VMDisplayPresenter.swift
+@@ -12,6 +12,12 @@ struct VMDisplayContext {
+     let pasteIntoGuest: (@MainActor () async throws -> Void)?
+     let addSharedFolder: (@MainActor (URL, Bool) async throws -> Void)?
+     let copyFilesToGuestDesktop: (@MainActor ([URL]) async throws -> Void)?
++    /// False when the run doesn't share the clipboard (`--no-share-clipboard`):
++    /// the window's Copy and Paste refuse and say why.
++    let clipboardSharing: Bool
++    /// False when the run doesn't share folders (`--no-share-folders`): the
++    /// window's Share Folder and file drops refuse and say why.
++    let folderSharing: Bool
+ 
+     init(
+         virtualMachine: VZVirtualMachine?,
+@@ -21,7 +27,9 @@ struct VMDisplayContext {
+         copyFromGuest: (@MainActor () async throws -> Void)? = nil,
+         pasteIntoGuest: (@MainActor () async throws -> Void)? = nil,
+         addSharedFolder: (@MainActor (URL, Bool) async throws -> Void)? = nil,
+-        copyFilesToGuestDesktop: (@MainActor ([URL]) async throws -> Void)? = nil
++        copyFilesToGuestDesktop: (@MainActor ([URL]) async throws -> Void)? = nil,
++        clipboardSharing: Bool = true,
++        folderSharing: Bool = true
+     ) {
+         self.virtualMachine = virtualMachine
+         self.vncURL = vncURL
+@@ -31,6 +39,8 @@ struct VMDisplayContext {
+         self.pasteIntoGuest = pasteIntoGuest
+         self.addSharedFolder = addSharedFolder
+         self.copyFilesToGuestDesktop = copyFilesToGuestDesktop
++        self.clipboardSharing = clipboardSharing
++        self.folderSharing = folderSharing
+     }
+ }
+ 
+@@ -107,6 +117,8 @@ enum NativeFileDrop {
+ private final class NativeVirtualMachineView: VZVirtualMachineView {
+     var onClipboardShortcut: ((NativeClipboardShortcut) -> Bool)?
+     var onFileDragEntered: (() -> Void)?
++    /// A drag of files the window won't take (folder sharing is off).
++    var onFileDragRefused: (() -> Void)?
+     var canAcceptFileDrop: (() -> Bool)?
+     var onFileDrop: (([URL]) -> Bool)?
+     private var cachedDragSequenceNumber: Int?
+@@ -145,6 +157,9 @@ private final class NativeVirtualMachineView: VZVirtualMachineView {
+         guard onFileDrop != nil, canAcceptFileDrop?() != false,
+             !fileURLs(from: sender).isEmpty
+         else {
++            if !fileURLs(from: sender).isEmpty {
++                onFileDragRefused?()
++            }
+             return []
+         }
+         onFileDragEntered?()
+@@ -216,6 +231,8 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
+     private var pasteIntoGuestAction: (@MainActor () async throws -> Void)?
+     private var addSharedFolderAction: (@MainActor (URL, Bool) async throws -> Void)?
+     private var copyFilesToGuestDesktopAction: (@MainActor ([URL]) async throws -> Void)?
++    private var clipboardSharing = true
++    private var folderSharing = true
+     private var fileDropTask: Task<Void, Never>?
+     private var fileDropInProgress = false
+     private var clipboardActionTask: Task<Void, Never>?
+@@ -238,6 +255,8 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
+         pasteIntoGuestAction = context.pasteIntoGuest
+         addSharedFolderAction = context.addSharedFolder
+         copyFilesToGuestDesktopAction = context.copyFilesToGuestDesktop
++        clipboardSharing = context.clipboardSharing
++        folderSharing = context.folderSharing
+ 
+         let application = NSApplication.shared
+         if application.activationPolicy() != .regular {
+@@ -278,6 +297,7 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
+         clipboardActionTask?.cancel()
+         machineView?.onClipboardShortcut = nil
+         machineView?.onFileDragEntered = nil
++        machineView?.onFileDragRefused = nil
+         machineView?.canAcceptFileDrop = nil
+         machineView?.onFileDrop = nil
+         machineView?.virtualMachine = nil
+@@ -363,6 +383,10 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
+         view.onFileDragEntered = { [weak self] in
+             self?.showOverlay("Drop to copy to the VM Desktop")
+         }
++        view.onFileDragRefused = { [weak self] in
++            guard let self, !folderSharing else { return }
++            refuse("A file drop", because: .folders)
++        }
+         view.canAcceptFileDrop = { [weak self] in
+             guard let self else { return false }
+             return copyFilesToGuestDesktopAction != nil && !fileDropInProgress
+@@ -542,7 +566,19 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
+         requestPasteIntoGuest()
+     }
+ 
++    /// Says in the window, and in the log, why an action that would share
++    /// something with the host was refused.
++    private func refuse(_ action: String, because refusal: HostSharingRefusal) {
++        let reason = refusal.errorDescription ?? "Sharing is off for this VM."
++        Logger.info("\(action) was refused: \(reason)", metadata: ["vm": vmName])
++        showOverlay(reason)
++    }
++
+     @objc private func shareFolder(_ sender: Any?) {
++        guard folderSharing else {
++            refuse("Share Folder", because: .folders)
++            return
++        }
+         guard let window, let addSharedFolderAction else {
+             showOverlay("Folder sharing unavailable")
+             return
+@@ -632,6 +668,10 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
+     }
+ 
+     private func requestCopyFromGuest() {
++        guard clipboardSharing else {
++            refuse("Copy VM → Mac", because: .clipboard)
++            return
++        }
+         guard let copyFromGuestAction else {
+             showOverlay("Copy VM → Mac unavailable")
+             return
+@@ -662,6 +702,10 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
+     }
+ 
+     private func requestPasteIntoGuest() {
++        guard clipboardSharing else {
++            refuse("Paste Mac → VM", because: .clipboard)
++            return
++        }
+         guard let pasteIntoGuestAction else {
+             showOverlay("Paste Mac → VM unavailable")
+             return
+diff --git a/libs/lume/src/Virtualization/VMVirtualizationService.swift b/libs/lume/src/Virtualization/VMVirtualizationService.swift
+index fd35bbd..d593712 100644
+--- a/libs/lume/src/Virtualization/VMVirtualizationService.swift
++++ b/libs/lume/src/Virtualization/VMVirtualizationService.swift
+@@ -19,30 +19,36 @@ struct VMVirtualizationServiceContext {
+     let networkMode: NetworkMode
+     /// Adds a virtio socket device (for host port forwards over vsock).
+     var socketDevice: Bool = false
+-    /// Host resources shared with the guest (clipboard, audio, Rosetta). All by default.
++    /// Host resources shared with the guest (clipboard, audio, Rosetta, live folders). All by default.
+     var hostSharing: HostSharing = .all
+ }
+ 
+ /// Host resources a VM is connected to. Lume shares all of them by default;
+-/// `lume run --no-share-clipboard`, `--no-share-audio`, `--no-share-rosetta`
+-/// or `--no-host-sharing` leaves them out, for guests that should stay
+-/// isolated from the host (untrusted software, automation).
++/// `lume run --no-share-clipboard`, `--no-share-audio`, `--no-share-rosetta`,
++/// `--no-share-folders` or `--no-host-sharing` leaves them out, for guests that
++/// should stay isolated from the host (untrusted software, automation).
+ public struct HostSharing: Sendable, Equatable {
+-    /// The SPICE agent console port with clipboard sharing.
++    /// The SPICE agent console port with clipboard sharing, Lume's SSH
++    /// clipboard sync, and the VM window's Copy and Paste.
+     public var clipboard: Bool
+     /// A virtio sound device wired to the host's audio output and input.
+     public var audio: Bool
+     /// Linux guests: the Rosetta directory share for x86-64 binaries.
+     public var rosetta: Bool
++    /// Folders shared while the VM runs: the VM window's "Share Folder" and
++    /// file drops, and the macOS live-share device they use. Folders named
++    /// with `--shared-dir` are shared either way.
++    public var folders: Bool
+ 
+-    public init(clipboard: Bool = true, audio: Bool = true, rosetta: Bool = true) {
++    public init(clipboard: Bool = true, audio: Bool = true, rosetta: Bool = true, folders: Bool = true) {
+         self.clipboard = clipboard
+         self.audio = audio
+         self.rosetta = rosetta
++        self.folders = folders
+     }
+ 
+     public static let all = HostSharing()
+-    public static let none = HostSharing(clipboard: false, audio: false, rosetta: false)
++    public static let none = HostSharing(clipboard: false, audio: false, rosetta: false, folders: false)
+ 
+     /// Adds the audio and clipboard devices this value allows. Rosetta is a
+     /// directory share and is handled with the other shares (Linux guests).
+@@ -579,21 +585,11 @@ final class DarwinVirtualizationService: BaseVirtualizationService {
+             }
+         }
+ 
+-        // Directory sharing. Keep a populated macOS automount device available so
+-        // the native toolbar can replace its share while the VM is running.
+-        var directorySharingDevices = createDirectorySharingDevices(
++        // Directory sharing (see macOSDirectorySharingDevices).
++        vzConfig.directorySharingDevices = macOSDirectorySharingDevices(
+             sharedDirectories: config.sharedDirectories,
+-            withLiveUpdatePlaceholder: true
++            liveShare: config.hostSharing.folders
+         )
+-        let automountTag = VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag
+-        if !directorySharingDevices.contains(where: {
+-            ($0 as? VZVirtioFileSystemDeviceConfiguration)?.tag == automountTag
+-        }) {
+-            let device = VZVirtioFileSystemDeviceConfiguration(tag: automountTag)
+-            device.share = createDirectoryShare([], withLiveUpdatePlaceholder: true)
+-            directorySharingDevices.append(device)
+-        }
+-        vzConfig.directorySharingDevices = directorySharingDevices
+ 
+         // USB Controller configuration
+         if #available(macOS 15.0, *) {
+@@ -605,6 +601,30 @@ final class DarwinVirtualizationService: BaseVirtualizationService {
+         return vzConfig
+     }
+ 
++    /// A macOS guest's directory-sharing devices: one per tag in
++    /// `sharedDirectories` and, when `liveShare` is on, a populated automount
++    /// device the window's "Share Folder" can replace while the VM runs. With
++    /// `liveShare` off (`--no-share-folders`) there's no device unless
++    /// `--shared-dir` asked for one.
++    static func macOSDirectorySharingDevices(
++        sharedDirectories: [SharedDirectory]?,
++        liveShare: Bool
++    ) -> [VZDirectorySharingDeviceConfiguration] {
++        var devices = createDirectorySharingDevices(
++            sharedDirectories: sharedDirectories,
++            withLiveUpdatePlaceholder: liveShare
++        )
++        let automountTag = VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag
++        if liveShare, !devices.contains(where: {
++            ($0 as? VZVirtioFileSystemDeviceConfiguration)?.tag == automountTag
++        }) {
++            let device = VZVirtioFileSystemDeviceConfiguration(tag: automountTag)
++            device.share = createDirectoryShare([], withLiveUpdatePlaceholder: true)
++            devices.append(device)
++        }
++        return devices
++    }
++
+     static func generateMacAddress() -> String {
+         VZMACAddress.randomLocallyAdministered().string
+     }
+diff --git a/libs/lume/tests/HostSharingTests.swift b/libs/lume/tests/HostSharingTests.swift
+index 5d4025d..adae68f 100644
+--- a/libs/lume/tests/HostSharingTests.swift
++++ b/libs/lume/tests/HostSharingTests.swift
+@@ -29,12 +29,15 @@ func runIndividualOptOuts() throws {
+ }
+ 
+ @MainActor
+-@Test("run --clipboard (SSH sync) is independent of host sharing")
+-func runSSHClipboardIndependent() throws {
++@Test("run --clipboard (SSH sync) needs clipboard sharing")
++func runSSHClipboardNeedsClipboardSharing() throws {
+     let command = try #require(
+-        try Lume.parseAsRoot(["run", "vm", "--clipboard", "--no-host-sharing"]) as? Run)
++        try Lume.parseAsRoot(["run", "vm", "--clipboard", "--no-share-audio"]) as? Run)
+     #expect(command.clipboard)
+-    #expect(command.hostSharing == .none)
++    #expect(command.hostSharing.clipboard)
++    #expect(throws: Error.self) {
++        _ = try Lume.parseAsRoot(["run", "vm", "--clipboard", "--no-host-sharing"])
++    }
+ }
+ 
+ @Test("HostSharing attaches only the devices it allows")
+diff --git a/libs/lume/tests/NativeWindowSharingTests.swift b/libs/lume/tests/NativeWindowSharingTests.swift
+new file mode 100644
+index 0000000..7e001e2
+--- /dev/null
++++ b/libs/lume/tests/NativeWindowSharingTests.swift
+@@ -0,0 +1,85 @@
++import Testing
++import Virtualization
++
++@testable import lume
++
++@MainActor
++@Suite("The VM window honours the sharing flags")
++struct NativeWindowSharingTests {
++    @Test("run --no-share-folders turns off live folder sharing only")
++    func noShareFolders() throws {
++        let command = try #require(try Lume.parseAsRoot(["run", "vm", "--no-share-folders"]) as? Run)
++        #expect(command.hostSharing == HostSharing(clipboard: true, audio: true, rosetta: true, folders: false))
++    }
++
++    @Test("run --no-host-sharing turns off live folder sharing too")
++    func noHostSharingIncludesFolders() throws {
++        let command = try #require(try Lume.parseAsRoot(["run", "vm", "--no-host-sharing"]) as? Run)
++        #expect(command.hostSharing == .none)
++        #expect(!command.hostSharing.folders)
++    }
++
++    @Test("a setup run that shares only the clipboard keeps folders off")
++    func clipboardOnlyRun() throws {
++        let command = try #require(
++            try Lume.parseAsRoot([
++                "run", "vm", "--share-clipboard", "--no-share-audio", "--no-share-rosetta", "--no-share-folders",
++            ]) as? Run)
++        #expect(command.hostSharing == HostSharing(clipboard: true, audio: false, rosetta: false, folders: false))
++    }
++
++    @Test("--clipboard can't be combined with --no-share-clipboard")
++    func clipboardSyncNeedsClipboardSharing() {
++        #expect(throws: Error.self) {
++            _ = try Lume.parseAsRoot(["run", "vm", "--clipboard", "--no-share-clipboard"])
++        }
++        #expect(throws: Error.self) {
++            _ = try Lume.parseAsRoot(["run", "vm", "--clipboard", "--no-host-sharing"])
++        }
++    }
++
++    @Test("a macOS run without folder sharing gets no live-share device")
++    func noLiveShareDevice() throws {
++        let tag = VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag
++        let live = DarwinVirtualizationService.macOSDirectorySharingDevices(
++            sharedDirectories: nil, liveShare: true)
++        let device = try #require(live.first as? VZVirtioFileSystemDeviceConfiguration)
++        #expect(live.count == 1)
++        #expect(device.tag == tag)
++
++        #expect(
++            DarwinVirtualizationService.macOSDirectorySharingDevices(
++                sharedDirectories: nil, liveShare: false
++            ).isEmpty)
++        #expect(
++            DarwinVirtualizationService.macOSDirectorySharingDevices(
++                sharedDirectories: [], liveShare: false
++            ).isEmpty)
++    }
++
++    @Test("folders named with --shared-dir are still shared without live sharing")
++    func explicitSharedDirectoryStays() throws {
++        let tag = VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag
++        let devices = DarwinVirtualizationService.macOSDirectorySharingDevices(
++            sharedDirectories: [SharedDirectory(hostPath: "/tmp/explicit", tag: tag, readOnly: true)],
++            liveShare: false)
++        let device = try #require(devices.first as? VZVirtioFileSystemDeviceConfiguration)
++        let share = try #require(device.share as? VZMultipleDirectoryShare)
++        #expect(devices.count == 1)
++        #expect(Swift.Set(share.directories.keys) == ["explicit"])
++    }
++
++    @Test("the window's refusals name the flag that turned sharing off")
++    func refusalMessages() {
++        #expect(HostSharingRefusal.clipboard.errorDescription?.contains("--no-share-clipboard") == true)
++        #expect(HostSharingRefusal.folders.errorDescription?.contains("--no-share-folders") == true)
++    }
++
++    @Test("the window shares by default, as Lume does")
++    func displayContextDefaults() {
++        let context = VMDisplayContext(
++            virtualMachine: nil, vncURL: nil, resolution: VMDisplayResolution(string: "1024x768")!)
++        #expect(context.clipboardSharing)
++        #expect(context.folderSharing)
++    }
++}

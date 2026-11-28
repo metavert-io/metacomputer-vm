@@ -62,6 +62,13 @@ VERSION="$LUME_VERSION-mcomp.$MCOMP_REVISION"
 got="$("$OUT/lume" --version)" || die "the built binary doesn't run"
 [ "$got" = "$VERSION" ] || die "the built binary says $got, not $VERSION: check LUME_VERSION and MCOMP_REVISION in UPSTREAM against the source and MCompVM.revision in patches/0002"
 "$OUT/lume" run --help 2>&1 | grep -q -- "--no-host-sharing" || die "the built binary lacks the host-sharing flags"
+for flag in --no-share-folders --setup-typing-socket; do
+  "$OUT/lume" run --help 2>&1 | grep -q -- "$flag" || die "the built binary lacks run $flag"
+done
+"$OUT/lume" create --help 2>&1 | grep -q -- "--isolated-install" || die "the built binary lacks create --isolated-install"
+"$OUT/lume" setup --help 2>&1 | grep -q -- "--no-boot" || die "the built binary lacks setup --no-boot"
+"$OUT/lume" set --help 2>&1 | grep -q -- "--network" || die "the built binary lacks set --network"
+"$OUT/lume" type --help >/dev/null 2>&1 || die "the built binary lacks the type command"
 {
   echo "version=$VERSION"
   echo "lume_version=$LUME_VERSION"
