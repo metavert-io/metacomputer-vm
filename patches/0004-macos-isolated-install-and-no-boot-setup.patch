@@ -28,18 +28,28 @@ twice on that network to finish setup. Two additions avoid both:
   entries. The admin's Desktop, Documents and Downloads are left for
   macOS to make: they're privacy-protected, so even root over SSH can't
   give them an owner.
+- Hardening: the overlay is read in full before the guest's disk is
+  touched, through descriptors (folders opened without following links,
+  each this user's and not writable by group or others; files opened
+  relative to their checked folder and read through that descriptor).
+  Folders keep their own modes. "Users/" is refused in any case or
+  Unicode form, as the case-insensitive volume compares names. Every path
+  is listed in the first-login script before it's written, with the
+  folders on the way, and the script is rewritten after each entry, so a
+  run that fails partway and is retried loses nothing; the script only
+  changes owners still at uid 99.
 Without these flags, create and setup behave as before.
 ---
  libs/lume/src/Commands/Create.swift           |  18 +-
- libs/lume/src/Commands/Setup.swift            |  88 +++++
+ libs/lume/src/Commands/Setup.swift            |  88 ++++
  libs/lume/src/LumeController.swift            |  34 +-
- .../Unattended/MacOSOfflineSetupPatcher.swift | 297 ++++++++++++++-
- .../src/Unattended/SetupSecretInput.swift     | 140 +++++++
+ .../Unattended/MacOSOfflineSetupPatcher.swift | 431 +++++++++++++++++-
+ .../src/Unattended/SetupSecretInput.swift     | 140 ++++++
  libs/lume/src/VM/DarwinVM.swift               |  17 +-
  libs/lume/src/VM/VM.swift                     |   3 +
  .../VMVirtualizationService.swift             |  31 +-
- libs/lume/tests/MacOSNoBootSetupTests.swift   | 344 ++++++++++++++++++
- 9 files changed, 933 insertions(+), 39 deletions(-)
+ libs/lume/tests/MacOSNoBootSetupTests.swift   | 426 +++++++++++++++++
+ 9 files changed, 1149 insertions(+), 39 deletions(-)
  create mode 100644 libs/lume/src/Unattended/SetupSecretInput.swift
  create mode 100644 libs/lume/tests/MacOSNoBootSetupTests.swift
 
@@ -280,10 +290,10 @@ index 8b38f93..48ef074 100644
      public func delete(name: String, storage: String? = nil) async throws {
          let normalizedName = normalizeVMName(name: name)
 diff --git a/libs/lume/src/Unattended/MacOSOfflineSetupPatcher.swift b/libs/lume/src/Unattended/MacOSOfflineSetupPatcher.swift
-index 524c3e8..ba569e9 100644
+index 524c3e8..951848b 100644
 --- a/libs/lume/src/Unattended/MacOSOfflineSetupPatcher.swift
 +++ b/libs/lume/src/Unattended/MacOSOfflineSetupPatcher.swift
-@@ -14,10 +14,101 @@ import Foundation
+@@ -14,10 +14,105 @@ import Foundation
  /// atomically-replaced files on the next boot even when their contents look correct.
  @MainActor
  final class MacOSOfflineSetupPatcher {
@@ -335,8 +345,9 @@ index 524c3e8..ba569e9 100644
 +                export PATH
 +                [ "$(id -u)" = 0 ] || { echo "run this as root" >&2; exit 1; }
 +                failed=0
++                # Only what is still at uid 99 (written from the host) changes owner.
 +                own() {
-+                  [ "$(stat -f %u:%g "$2" 2>/dev/null)" = "$1" ] && return 0
++                  [ "$(stat -f %u "$2" 2>/dev/null)" = 99 ] || return 0
 +                  chown -h "$1" "$2" || failed=$((failed + 1))
 +                }
 +                \(lines)
@@ -349,8 +360,7 @@ index 524c3e8..ba569e9 100644
 +
 +                """
 +        }
- 
--    init(fileManager: FileManager = .default) {
++
 +        /// The entries of a script `text` wrote (its `own` lines).
 +        static func owners(in script: String) -> [(owner: String, path: String)] {
 +            script.split(separator: "\n").compactMap { line in
@@ -372,14 +382,18 @@ index 524c3e8..ba569e9 100644
 +    static let setupAdminName = "lume"
 +    static let setupAdminUID = "501"
 +    static let setupAdminGID = "20"
-+
+ 
+-    init(fileManager: FileManager = .default) {
 +    private let fileManager: FileManager
 +    private let noBoot: NoBootOptions?
 +    /// While a no-boot patch runs: the Data volume's root, for the symbolic-link
 +    /// guard and the owners list.
 +    private var guardedRoot: URL?
-+    /// Guest paths the no-boot patch wrote, with their owners (uid:gid).
++    /// Guest paths the no-boot patch wrote or made, with their owners (uid:gid).
 +    private var writtenOwners: [(owner: String, path: String)] = []
++    private var recordedPaths = Swift.Set<String>()
++    /// Where the first-login script goes (no-boot only).
++    private var firstLoginScriptURL: URL?
 +
 +    init(fileManager: FileManager = .default, noBoot: NoBootOptions? = nil) {
          self.fileManager = fileManager
@@ -387,7 +401,7 @@ index 524c3e8..ba569e9 100644
      }
  
      func patch(vm: VM) throws {
-@@ -110,11 +201,25 @@ final class MacOSOfflineSetupPatcher {
+@@ -110,11 +205,36 @@ final class MacOSOfflineSetupPatcher {
  
      // MARK: - Guest Patching
  
@@ -398,8 +412,19 @@ index 524c3e8..ba569e9 100644
 +
      private func patchMountedDataVolume(at mountPoint: URL) throws {
 -        let user = GuestUser(username: "lume", realName: "lume", password: "lume", uid: "501", gid: "20")
-+        guardedRoot = noBoot == nil ? nil : mountPoint.standardizedFileURL
 +        writtenOwners = []
++        recordedPaths = []
++        // No-boot: before anything is written to the guest's disk, read the
++        // whole overlay (checked, through descriptors) and start the
++        // first-login script with an earlier run's entries.
++        var overlayEntries: [OverlayEntry] = []
++        if let noBoot {
++            if let overlay = noBoot.overlay {
++                overlayEntries = try Self.readOverlay(at: overlay)
++            }
++            try startFirstLoginScript(at: noBoot.firstLoginScript)
++        }
++        guardedRoot = noBoot == nil ? nil : mountPoint.standardizedFileURL
 +        defer { guardedRoot = nil }
 +        let user = GuestUser(
 +            username: Self.setupAdminName, realName: Self.setupAdminName,
@@ -414,15 +439,13 @@ index 524c3e8..ba569e9 100644
  
          let userUUID = try createOrUpdateUser(user, mountPoint: mountPoint)
          try addUserToGroups(user, uuid: userUUID, mountPoint: mountPoint)
-@@ -123,6 +228,155 @@ final class MacOSOfflineSetupPatcher {
+@@ -123,6 +243,272 @@ final class MacOSOfflineSetupPatcher {
          try configureAutologin(user, mountPoint: mountPoint)
          try enableSSH(mountPoint: mountPoint)
          try configurePowerAndLockSettings(mountPoint: mountPoint)
-+        if let noBoot {
-+            if let overlay = noBoot.overlay {
-+                try copyOverlay(from: overlay, to: mountPoint)
-+            }
-+            try writeFirstLoginScript(to: noBoot.firstLoginScript)
++        if noBoot != nil {
++            try copyOverlay(overlayEntries, to: mountPoint)
++            try writeFirstLoginScript()
 +        }
 +    }
 +
@@ -436,30 +459,87 @@ index 524c3e8..ba569e9 100644
 +        }
 +    }
 +
-+    /// Copies the overlay folder's files into the Data volume at the same paths.
-+    private func copyOverlay(from overlay: URL, to mountPoint: URL) throws {
-+        let base = overlay.standardizedFileURL.path
++    /// An overlay entry, checked and read: a folder (no contents) or a file.
++    struct OverlayEntry {
++        let relative: String
++        let mode: Int
++        let contents: Data?
++    }
++
++    /// Largest overlay file read.
++    static let maxOverlayFileBytes = 64 << 20
++
++    /// Reads the overlay folder, all of it, before the guest's disk is
++    /// touched. The overlay folder and every folder in it are opened without
++    /// following links and must be this user's and not writable by group or
++    /// others; each entry is opened relative to its checked folder, without
++    /// following links, and a file is read through that descriptor. So
++    /// nothing can be swapped in between the check and the read.
++    static func readOverlay(at url: URL) throws -> [OverlayEntry] {
++        let path = url.standardizedFileURL.path
++        let root = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
++        guard root >= 0 else {
++            throw UnattendedError.commandExecutionFailed(
++                "The overlay \(path) isn't a folder (or is a symbolic link)")
++        }
++        defer { close(root) }
++        _ = try checkOverlayFolder(root, name: "The overlay folder \(path)")
++        var entries: [OverlayEntry] = []
++        try readOverlayFolder(root, prefix: "", into: &entries)
++        return entries
++    }
++
++    /// A folder of the overlay: this user's, not writable by group or others.
++    /// Returns its mode.
++    private static func checkOverlayFolder(_ fd: Int32, name: String) throws -> Int {
 +        var info = stat()
-+        guard lstat(base, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
-+            throw UnattendedError.commandExecutionFailed("The overlay \(base) isn't a folder")
++        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
++            throw UnattendedError.commandExecutionFailed("\(name) isn't a folder")
 +        }
-+        guard let walker = fileManager.enumerator(atPath: base) else {
-+            throw UnattendedError.commandExecutionFailed("Could not read the overlay \(base)")
++        guard info.st_uid == getuid() else {
++            throw UnattendedError.commandExecutionFailed("\(name) isn't yours")
 +        }
-+        var entries: [String] = []
-+        for case let relative as String in walker {
-+            entries.append(relative)
++        guard info.st_mode & 0o022 == 0 else {
++            throw UnattendedError.commandExecutionFailed("\(name) is writable by group or others")
 +        }
-+        for relative in entries.sorted() {
-+            try Self.checkOverlayPath(relative)
-+            let source = base + "/" + relative
-+            guard lstat(source, &info) == 0 else {
++        return Int(info.st_mode & 0o777)
++    }
++
++    private static func readOverlayFolder(
++        _ folder: Int32, prefix: String, into entries: inout [OverlayEntry]
++    ) throws {
++        let listing = dup(folder)
++        guard listing >= 0, let stream = fdopendir(listing) else {
++            if listing >= 0 { close(listing) }
++            throw UnattendedError.commandExecutionFailed("Could not read the overlay folder \(prefix)")
++        }
++        var names: [String] = []
++        while let entry = readdir(stream) {
++            let name = withUnsafeBytes(of: entry.pointee.d_name) { buffer in
++                String(decoding: buffer.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
++            }
++            if name != "." && name != ".." { names.append(name) }
++        }
++        closedir(stream)
++
++        for name in names.sorted() {
++            let relative = prefix.isEmpty ? name : prefix + "/" + name
++            try checkOverlayPath(relative)
++            let fd = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
++            guard fd >= 0 else {
++                throw UnattendedError.commandExecutionFailed(
++                    "The overlay entry \(relative) isn't a file or a folder (symbolic links aren't allowed)")
++            }
++            defer { close(fd) }
++            var info = stat()
++            guard fstat(fd, &info) == 0 else {
 +                throw UnattendedError.commandExecutionFailed("Could not read the overlay entry \(relative)")
 +            }
-+            let destination = mountPoint.appendingPath(relative)
 +            switch info.st_mode & S_IFMT {
 +            case S_IFDIR:
-+                try createDirectory(destination, mode: 0o755)
++                let mode = try checkOverlayFolder(fd, name: "The overlay folder \(relative)")
++                entries.append(OverlayEntry(relative: relative, mode: mode, contents: nil))
++                try readOverlayFolder(fd, prefix: relative, into: &entries)
 +            case S_IFREG:
 +                let mode = Int(info.st_mode & 0o7777)
 +                guard mode & 0o6000 == 0 else {
@@ -470,13 +550,61 @@ index 524c3e8..ba569e9 100644
 +                    throw UnattendedError.commandExecutionFailed(
 +                        "The overlay file \(relative) is writable by group or others")
 +                }
-+                try writeData(try Data(contentsOf: URL(fileURLWithPath: source)), to: destination, mode: mode)
-+                Logger.info("Overlay file written", metadata: ["path": relative])
++                guard info.st_size <= off_t(maxOverlayFileBytes) else {
++                    throw UnattendedError.commandExecutionFailed("The overlay file \(relative) is too large")
++                }
++                entries.append(OverlayEntry(relative: relative, mode: mode, contents: try readAll(fd, relative)))
 +            default:
 +                throw UnattendedError.commandExecutionFailed(
 +                    "The overlay entry \(relative) isn't a file or a folder (symbolic links aren't allowed)")
 +            }
 +        }
++    }
++
++    private static func readAll(_ fd: Int32, _ relative: String) throws -> Data {
++        var data = Data()
++        var buffer = [UInt8](repeating: 0, count: 65536)
++        while true {
++            let n = read(fd, &buffer, buffer.count)
++            if n < 0 && errno == EINTR { continue }
++            guard n >= 0 else {
++                throw UnattendedError.commandExecutionFailed("Could not read the overlay file \(relative)")
++            }
++            if n == 0 { return data }
++            data.append(contentsOf: buffer[0..<n])
++            guard data.count <= maxOverlayFileBytes else {
++                throw UnattendedError.commandExecutionFailed("The overlay file \(relative) is too large")
++            }
++        }
++    }
++
++    /// Writes the checked overlay into the Data volume at the same paths.
++    /// Folders the guest didn't have get the overlay folder's own mode.
++    private func copyOverlay(_ entries: [OverlayEntry], to mountPoint: URL) throws {
++        for entry in entries {
++            let destination = mountPoint.appendingPath(entry.relative)
++            if let contents = entry.contents {
++                try writeData(contents, to: destination, mode: entry.mode)
++                Logger.info("Overlay file written", metadata: ["path": entry.relative])
++            } else {
++                try createDirectory(destination, mode: entry.mode)
++            }
++        }
++    }
++
++    /// A name as the Data volume compares it: APFS there is case-insensitive
++    /// and normalization-insensitive, so "users" and "U\u{017F}ers" (a long s)
++    /// open /Users. Canonical decomposition, then Unicode case folding.
++    static func volumeFolded<S: StringProtocol>(_ name: S) -> String {
++        String(name).decomposedStringWithCanonicalMapping.folding(options: [.caseInsensitive], locale: nil)
++    }
++
++    /// Whether a path relative to the Data volume is the setup admin's home
++    /// or inside it, compared as the volume compares names.
++    static func isInAdminHome(_ relative: String) -> Bool {
++        let components = relative.split(separator: "/")
++        return components.count >= 2 && volumeFolded(components[0]) == volumeFolded("Users")
++            && volumeFolded(components[1]) == volumeFolded(setupAdminName)
 +    }
 +
 +    /// An overlay path: plain names only, nothing in the users' homes.
@@ -488,49 +616,63 @@ index 524c3e8..ba569e9 100644
 +        else {
 +            throw UnattendedError.commandExecutionFailed("The overlay has an entry with an unusable name")
 +        }
-+        guard components.first != "Users" else {
++        guard volumeFolded(components[0]) != volumeFolded("Users") else {
 +            throw UnattendedError.commandExecutionFailed(
 +                "The overlay entry \(relative) is in Users/: homes belong to their users, so add those files after the first login")
 +        }
 +    }
 +
-+    /// Writes the first-login script on this Mac (owner-only, never through a
-+    /// symbolic link). A script already at that path, from an earlier no-boot
-+    /// patch whose first login hasn't happened, keeps its entries: the folders
-+    /// that patch made exist now and wouldn't be noted again.
-+    private func writeFirstLoginScript(to url: URL) throws {
-+        var earlier: [(owner: String, path: String)] = []
++    /// Starts the first-login script on this Mac, before the guest's disk is
++    /// touched, keeping the entries of a script already at that path (an
++    /// earlier no-boot run whose first login hasn't happened, finished or not).
++    private func startFirstLoginScript(at url: URL) throws {
 +        var info = stat()
 +        if lstat(url.path, &info) == 0 {
 +            guard (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid() else {
 +                throw UnattendedError.commandExecutionFailed(
 +                    "Refusing to write the first-login script over \(url.path): it isn't a regular file of yours")
 +            }
-+            earlier = FirstLoginScript.owners(in: (try? String(contentsOf: url, encoding: .utf8)) ?? "")
++            for entry in FirstLoginScript.owners(in: (try? String(contentsOf: url, encoding: .utf8)) ?? "")
++            where recordedPaths.insert(entry.path).inserted {
++                writtenOwners.append(entry)
++            }
 +        }
-+        var seen = Swift.Set<String>()
-+        var owners: [(owner: String, path: String)] = []
-+        for entry in (earlier + writtenOwners).reversed() where seen.insert(entry.path).inserted {
-+            owners.append(entry)
-+        }
-+        try Data(FirstLoginScript.text(owners: owners.reversed()).utf8).write(to: url, options: .atomic)
-+        try setPermissions(url, 0o600)
-+        Logger.info(
-+            "First-login script written: run it as root in the VM at its first login, before anything else",
-+            metadata: ["path": url.path, "files": "\(owners.count)"])
++        firstLoginScriptURL = url
++        try writeFirstLoginScript()
 +    }
 +
-+    /// Notes a path the no-boot patch wrote, with the owner the first-login
-+    /// script gives it: the setup admin in its home, root everywhere else.
-+    private func recordOwner(of url: URL) {
++    /// Writes the first-login script with every entry so far (owner-only,
++    /// replacing the file, never through a symbolic link). It's rewritten
++    /// after each new entry, so a run that fails or stops partway leaves a
++    /// script that covers what it wrote.
++    private func writeFirstLoginScript() throws {
++        guard let url = firstLoginScriptURL else { return }
++        try Data(FirstLoginScript.text(owners: writtenOwners).utf8).write(to: url, options: .atomic)
++        try setPermissions(url, 0o600)
++    }
++
++    /// Notes, before it's written, a path the no-boot patch is about to
++    /// write or make, and every folder on the way to it, with the owner the
++    /// first-login script gives each: the setup admin in its home, root
++    /// everywhere else. The script only changes what is still at uid 99,
++    /// i.e. what the host made, so folders macOS made are listed harmlessly.
++    private func recordOwner(of url: URL) throws {
 +        guard let root = guardedRoot else { return }
 +        let path = url.standardizedFileURL.path
 +        guard path.hasPrefix(root.path + "/") else { return }
-+        let relative = String(path.dropFirst(root.path.count + 1))
-+        let home = "Users/\(Self.setupAdminName)"
-+        let owner = relative == home || relative.hasPrefix(home + "/")
-+            ? "\(Self.setupAdminUID):\(Self.setupAdminGID)" : "0:0"
-+        writtenOwners.append((owner, "/" + relative))
++        var relative = ""
++        var added = false
++        for component in path.dropFirst(root.path.count + 1).split(separator: "/") {
++            relative = relative.isEmpty ? String(component) : relative + "/" + component
++            guard recordedPaths.insert("/" + relative).inserted else { continue }
++            let owner = Self.isInAdminHome(relative)
++                ? "\(Self.setupAdminUID):\(Self.setupAdminGID)" : "0:0"
++            writtenOwners.append((owner, "/" + relative))
++            added = true
++        }
++        if added {
++            try writeFirstLoginScript()
++        }
 +    }
 +
 +    /// In a no-boot patch: refuses `url` if it, or a folder on the way to it
@@ -563,14 +705,14 @@ index 524c3e8..ba569e9 100644
 +    /// Creates an empty file unless it exists (stock behaviour), noting it.
 +    private func createEmptyFileIfMissing(_ url: URL) throws {
 +        try checkNoSymbolicLinks(url)
++        try recordOwner(of: url)
 +        if !fileManager.fileExists(atPath: url.path) {
 +            fileManager.createFile(atPath: url.path, contents: Data())
 +        }
-+        recordOwner(of: url)
      }
  
      private struct GuestUser {
-@@ -215,13 +469,11 @@ final class MacOSOfflineSetupPatcher {
+@@ -215,13 +601,11 @@ final class MacOSOfflineSetupPatcher {
  
      private func createHomeAndUserPreferences(_ user: GuestUser, mountPoint: URL) throws {
          let home = mountPoint.appendingPath(user.homeDirectory.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
@@ -589,7 +731,7 @@ index 524c3e8..ba569e9 100644
              try createDirectory(home.appendingPath(relativePath), mode: 0o755)
          }
          try setPermissions(home, 0o755)
-@@ -250,9 +502,7 @@ final class MacOSOfflineSetupPatcher {
+@@ -250,9 +634,7 @@ final class MacOSOfflineSetupPatcher {
      private func markSetupAssistantComplete(_ user: GuestUser, mountPoint: URL) throws {
          let marker = mountPoint.appendingPath("private/var/db/.AppleSetupDone")
          try createDirectory(marker.deletingLastPathComponent(), mode: 0o755)
@@ -600,7 +742,7 @@ index 524c3e8..ba569e9 100644
          try setPermissions(marker, 0o644)
  
          let setupPreferences: [String: Any] = [
-@@ -312,9 +562,7 @@ final class MacOSOfflineSetupPatcher {
+@@ -312,9 +694,7 @@ final class MacOSOfflineSetupPatcher {
          try createDirectory(launchdStateDir, mode: 0o755)
  
          let migratedMarker = launchdStateDir.appendingPathComponent("disabled.migrated")
@@ -611,20 +753,17 @@ index 524c3e8..ba569e9 100644
          try setPermissions(migratedMarker, 0o644)
  
          var disabled = try readPlistIfPresent(disabledPlist)
-@@ -487,6 +735,7 @@ final class MacOSOfflineSetupPatcher {
+@@ -487,6 +867,9 @@ final class MacOSOfflineSetupPatcher {
          preserveExisting: Bool = false
      ) throws {
          try createDirectory(url.deletingLastPathComponent(), mode: 0o755)
 +        try checkNoSymbolicLinks(url)
++        // Noted before the write, so a write that fails is still listed.
++        try recordOwner(of: url)
          let exists = fileManager.fileExists(atPath: url.path)
          if exists {
              try setPermissions(url, mode | 0o200)
-@@ -502,15 +751,29 @@ final class MacOSOfflineSetupPatcher {
-         }
- 
-         try setPermissions(url, mode)
-+        // Every file, new or not (an earlier patch may have made it).
-+        recordOwner(of: url)
+@@ -505,12 +888,26 @@ final class MacOSOfflineSetupPatcher {
      }
  
      private func createDirectory(_ url: URL, mode: Int) throws {
@@ -633,14 +772,16 @@ index 524c3e8..ba569e9 100644
 +            try setPermissions(url, mode)
 +            return
 +        }
-+        // No-boot: folders that exist keep their modes and owners; new ones
-+        // are noted.
++        // No-boot: folders that exist keep their modes; the folder and its
++        // parents are noted before anything is made.
 +        let missing = try checkNoSymbolicLinks(url)
++        try recordOwner(of: url)
          try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
 -        try setPermissions(url, mode)
++        let target = url.standardizedFileURL.path
 +        for folder in missing {
-+            try setPermissions(folder, folder == url.standardizedFileURL ? mode : 0o755)
-+            recordOwner(of: folder)
++            // Compared as paths: two URLs of one folder can differ by a trailing slash.
++            try setPermissions(folder, folder.standardizedFileURL.path == target ? mode : 0o755)
 +        }
      }
  
@@ -904,10 +1045,10 @@ index d593712..8192d16 100644
          if config.socketDevice {
 diff --git a/libs/lume/tests/MacOSNoBootSetupTests.swift b/libs/lume/tests/MacOSNoBootSetupTests.swift
 new file mode 100644
-index 0000000..37ac48e
+index 0000000..d715499
 --- /dev/null
 +++ b/libs/lume/tests/MacOSNoBootSetupTests.swift
-@@ -0,0 +1,344 @@
+@@ -0,0 +1,426 @@
 +import Darwin
 +import Foundation
 +import Testing
@@ -1144,11 +1285,10 @@ index 0000000..37ac48e
 +        }
 +        // macOS makes the privacy-protected home folders itself.
 +        #expect(!FileManager.default.fileExists(atPath: volume.url("Users/lume/Desktop").path))
-+        #expect(text.contains("[ \"$(stat -f %u:%g \"$2\" 2>/dev/null)\" = \"$1\" ] && return 0"))
-+        // Folders that already existed keep their owner.
-+        #expect(!text.contains("'/private/var/db/dslocal/nodes/Default'\n"))
-+        #expect(!text.contains("'/private/var/db/dslocal/nodes/Default/groups'\n"))
-+        #expect(!text.contains("'/private/etc'\n"))
++        // Folders that already existed are listed (as the parents of what was written) but keep their owner:
++        // the script changes only what is still at uid 99, i.e. what the host made.
++        #expect(text.contains("[ \"$(stat -f %u \"$2\" 2>/dev/null)\" = 99 ] || return 0"))
++        #expect(!text.contains("/Desktop'"))
 +        // It's a valid shell script.
 +        let check = Process()
 +        check.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -1250,5 +1390,88 @@ index 0000000..37ac48e
 +        #expect(decodeKCPassword(try Data(contentsOf: volume.url("private/etc/kcpassword"))) == "lume")
 +        #expect(FileManager.default.fileExists(atPath: volume.url("Users/lume/Desktop").path))
 +        #expect(try FileManager.default.contentsOfDirectory(atPath: volume.url("Library/LaunchDaemons").path).isEmpty)
++    }
++}
++
++// MARK: - Review fixes (PR #2)
++
++@MainActor
++@Suite("setup --no-boot: overlay and ownership hardening")
++struct MacOSNoBootSetupHardeningTests {
++    static let password = "plum-river-oak-42"  // gitleaks:allow (a made-up test password)
++
++    @Test("[review 1] an overlay folder others can write to is refused, at any depth")
++    func overlayFolderWritableByOthers() throws {
++        for (folder, mode) in [("private/etc/ssh", 0o775), ("", 0o777)] {
++            let volume = try FakeDataVolume()
++            defer { volume.remove() }
++            let overlay = try makeOverlay(["private/etc/ssh/mcomp-keys/lume": ("ssh-ed25519 AAAA test\n", 0o644)])
++            defer { try? FileManager.default.removeItem(at: overlay) }
++            chmod(overlay.appendingPathComponent(folder).path, mode_t(mode))
++            #expect(throws: Error.self) {
++                try MacOSOfflineSetupPatcher(noBoot: noBoot(Self.password, overlay: overlay, script: scriptURL()))
++                    .patchDataVolume(at: volume.root)
++            }
++            // Refused before anything was written to the guest's disk.
++            #expect(!FileManager.default.fileExists(atPath: volume.url("private/etc/kcpassword").path))
++        }
++    }
++
++    @Test("[review 2] a setup that fails partway, then is retried, still lists what the failed run made")
++    func retryAfterFailureKeepsRepairs() throws {
++        let volume = try FakeDataVolume()
++        defer { volume.remove() }
++        let script = scriptURL()
++        defer { try? FileManager.default.removeItem(at: script) }
++        // A link where the patch writes kcpassword: the first run fails there, after making the admin's home.
++        try FileManager.default.createDirectory(at: volume.url("private/etc"), withIntermediateDirectories: true)
++        try FileManager.default.createSymbolicLink(
++            at: volume.url("private/etc/kcpassword"), withDestinationURL: URL(fileURLWithPath: "/dev/null"))
++        #expect(throws: Error.self) {
++            try MacOSOfflineSetupPatcher(noBoot: noBoot(Self.password, script: script)).patchDataVolume(at: volume.root)
++        }
++        #expect(FileManager.default.fileExists(atPath: volume.url("Users/lume/Library/Preferences").path))
++        let afterFailure = (try? String(contentsOf: script, encoding: .utf8)) ?? ""
++        let home = "/Users/\(MacOSOfflineSetupPatcher.setupAdminName)"
++        #expect(afterFailure.contains("own 501:20 '\(home)/Library'\n"), "the failed run's script lists its folders")
++
++        try FileManager.default.removeItem(at: volume.url("private/etc/kcpassword"))
++        try MacOSOfflineSetupPatcher(noBoot: noBoot(Self.password, script: script)).patchDataVolume(at: volume.root)
++        let text = try String(contentsOf: script, encoding: .utf8)
++        for path in [home, home + "/Library", home + "/Library/Preferences"] {
++            #expect(text.contains("own 501:20 '\(path)'\n"), "the retry's script lacks \(path)")
++        }
++        #expect(text.contains("own 0:0 '/private/etc/kcpassword'\n"))
++        // The script changes only what the host left at uid 99, so listing folders macOS owns is harmless.
++        #expect(text.contains("[ \"$(stat -f %u \"$2\" 2>/dev/null)\" = 99 ] || return 0"))
++    }
++
++    @Test("[review 4] an overlay folder keeps its own mode")
++    func overlayFolderMode() throws {
++        let volume = try FakeDataVolume()
++        defer { volume.remove() }
++        let overlay = try makeOverlay(["private/etc/mcomp-private/token": ("secret-ish\n", 0o600)])
++        defer { try? FileManager.default.removeItem(at: overlay) }
++        chmod(overlay.appendingPathComponent("private/etc/mcomp-private").path, 0o700)
++        try MacOSOfflineSetupPatcher(noBoot: noBoot(Self.password, overlay: overlay, script: scriptURL()))
++            .patchDataVolume(at: volume.root)
++        #expect(volume.mode("private/etc/mcomp-private") == 0o700)
++        #expect(volume.mode("private/etc/mcomp-private/token") == 0o600)
++        // A folder that was already on the guest keeps the guest's mode.
++        #expect(volume.mode("private/etc") != -1)
++    }
++
++    @Test("[review 5] Users/ is refused in any case or Unicode form, and homes are recognised the same way")
++    func usersRuleIsCaseInsensitive() {
++        // "U\u{017F}ers" (a long s) opens /Users on a case-insensitive APFS volume, as "users" does.
++        for path in ["users/lume/.ssh/authorized_keys", "USERS/lume/x", "uSeRs", "U\u{017F}ers/lume/.ssh/authorized_keys"] {
++            #expect(throws: Error.self) { try MacOSOfflineSetupPatcher.checkOverlayPath(path) }
++        }
++        #expect(MacOSOfflineSetupPatcher.isInAdminHome("Users/lume/Library"))
++        #expect(MacOSOfflineSetupPatcher.isInAdminHome("users/LUME/.ssh"))
++        #expect(MacOSOfflineSetupPatcher.isInAdminHome("USERS/lume"))
++        #expect(MacOSOfflineSetupPatcher.isInAdminHome("U\u{017F}ers/lume/x"))
++        #expect(!MacOSOfflineSetupPatcher.isInAdminHome("Users/lumen/x"))
++        #expect(!MacOSOfflineSetupPatcher.isInAdminHome("private/etc/Users/\(MacOSOfflineSetupPatcher.setupAdminName)"))
 +    }
 +}

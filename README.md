@@ -86,9 +86,15 @@ mcomp-vm setup my-mac --no-boot --admin-password-file ./admin-password \
     command line, the environment or Lume's default.
   - `--overlay DIR` copies a folder's files into the VM's Data volume at the
     same paths: for example an SSH host key, a file in
-    `private/etc/ssh/sshd_config.d/` and key lists. They're installed owned
-    by root, with their modes. Symbolic links, setuid files, files others
-    can write and files in homes (`Users/`) are refused.
+    `private/etc/ssh/sshd_config.d/` and key lists.
+    - They're installed owned by root, with their modes; folders the VM
+      didn't have get the overlay folder's mode.
+    - The overlay folder and every folder in it must be yours and not
+      writable by group or others.
+    - Symbolic links, setuid files, files others can write and anything in
+      the homes (`Users/`, in any case) are refused.
+    - It's all read before the VM's disk is touched, through checked file
+      descriptors, so nothing can be swapped in after the checks.
   - It never writes through a symbolic link on the VM's disk.
   - The VM must have booted once first: macOS makes its first-boot state then,
     the admin group among it.
@@ -105,9 +111,13 @@ mcomp-vm setup my-mac --no-boot --admin-password-file ./admin-password \
   - Run it as root in the VM at the admin's first login, before anything
     else, as in the example. It also updates the Recovery environment's user
     list. `/var/db/mcomp-vm/first-login.done` in the VM records the result.
-  - Folders that already existed keep their owners. Running `--no-boot`
-    again before that first login? Give it the same script path: the
-    script keeps its earlier entries.
+  - Each path goes into the script before it's written, with the folders on
+    the way, and the script is rewritten after each one. A run that fails
+    partway still leaves a script that covers what it wrote.
+  - The script changes only what is still at uid 99, i.e. what your Mac
+    made, so folders macOS made keep their owners.
+  - Running `--no-boot` again before that first login, after a failure or
+    not? Give it the same script path: the script keeps its earlier entries.
   - It leaves the admin's Desktop, Documents and Downloads for macOS to make:
     they're privacy-protected, so not even root over SSH could give them an
     owner afterwards.
@@ -128,7 +138,9 @@ mcomp-vm run my-vm --network gateway:/path/to/net.sock   # runs
 
 - `create --network none` and `set NAME --network none` store it;
   `create --isolated-install` stores it too. `set --network nat` (or
-  `bridged`) changes it back. Gateway networking is per run, never stored.
+  `bridged`) changes it back. `set --network` needs the VM stopped: it
+  takes the run lock, whatever network the VM is on. Gateway networking is
+  per run, never stored.
 - A run of such a VM without `--network` is refused before anything starts.
   `run --network none` is refused too: "none" is stored, not run.
 - Other VMs are unchanged.
@@ -164,7 +176,9 @@ mcomp-vm type --socket ~/.lume/my-mac/setup-typing.sock < ./admin-password
   and refuses anything else. It refuses when the VM's window isn't open.
 
 Both helps refuse while Caps Lock is on or a modifier key is held on your
-Mac. The VM must use a US (or ABC) keyboard layout.
+Mac. They check again before every character, so if either changes while
+typing, typing stops at once and says how far it got (never what). The VM
+must use a US (or ABC) keyboard layout.
 
 **Setup only, and why.** These keystrokes reach the VM as its own USB
 keyboard, which macOS can't tell from real hardware. Whatever can type

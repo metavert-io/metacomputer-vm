@@ -133,6 +133,13 @@ Things that bit before:
 - Root over SSH can't change the privacy-protected folders in a home
   (Desktop, Documents, Downloads: "Operation not permitted"; sshd has no
   Full Disk Access), so `--no-boot` doesn't create them.
+- Compare file paths, not `URL`s: two URLs of one folder can differ by a
+  trailing slash (that once left new no-boot folders at 0755).
+- The Data volume is case-insensitive and normalization-insensitive APFS:
+  "users" and "U\u{017F}ers" (a long s) both open `/Users`. Compare guest
+  names with `MacOSOfflineSetupPatcher.volumeFolded`.
+- "Is the VM stopped?" means the run lock on its config file is free;
+  `isRunning` guesses from DHCP leases and ping.
 - A fresh disk's `/private/var/db/dslocal/nodes/Default` has no search bit
   (`drw-------`): nothing under it is visible from the host until
   `ensureDirectoryExecutable` runs.

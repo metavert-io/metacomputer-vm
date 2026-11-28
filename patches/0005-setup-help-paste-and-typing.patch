@@ -18,6 +18,8 @@ runs with no VNC server (`--vnc disabled`):
   terminal) and the run types it into the window the same way: letters,
   digits and hyphens. It refuses when the window isn't open. The text is
   never logged.
+Both check Caps Lock and the modifier keys before every character; if
+they change, typing stops at once and says how far it got, never what.
 Keystrokes sent this way look like real hardware to macOS, so they can
 answer the guest's privacy prompts: the socket is for setup, not for
 programs that use the VM. Runs with VNC, or without the new flag, are
@@ -27,13 +29,13 @@ unchanged.
  libs/lume/src/Commands/TypeText.swift     |  34 +++
  libs/lume/src/LumeController.swift        |   6 +-
  libs/lume/src/Utils/CommandRegistry.swift |   1 +
- libs/lume/src/VM/GuestKeyboard.swift      | 117 ++++++++
+ libs/lume/src/VM/GuestKeyboard.swift      | 156 ++++++++++
  libs/lume/src/VM/SetupTypingSocket.swift  | 341 ++++++++++++++++++++++
  libs/lume/src/VM/VM.swift                 |  55 +++-
- libs/lume/src/VM/VMDisplayPresenter.swift |  79 ++++-
+ libs/lume/src/VM/VMDisplayPresenter.swift |  87 +++++-
  libs/lume/tests/Mocks/MockVM.swift        |   5 +-
- libs/lume/tests/SetupHelpTests.swift      | 185 ++++++++++++
- 10 files changed, 827 insertions(+), 9 deletions(-)
+ libs/lume/tests/SetupHelpTests.swift      | 219 ++++++++++++++
+ 10 files changed, 908 insertions(+), 9 deletions(-)
  create mode 100644 libs/lume/src/Commands/TypeText.swift
  create mode 100644 libs/lume/src/VM/GuestKeyboard.swift
  create mode 100644 libs/lume/src/VM/SetupTypingSocket.swift
@@ -155,10 +157,10 @@ index b3cddea..9401790 100644
      }
 diff --git a/libs/lume/src/VM/GuestKeyboard.swift b/libs/lume/src/VM/GuestKeyboard.swift
 new file mode 100644
-index 0000000..fefc391
+index 0000000..ad716c8
 --- /dev/null
 +++ b/libs/lume/src/VM/GuestKeyboard.swift
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,156 @@
 +import Foundation
 +
 +/// One key press on the VM's keyboard: a key of the US layout (its macOS
@@ -178,6 +180,8 @@ index 0000000..fefc391
 +    case windowNotUp
 +    case modifiersHeld
 +    case capsLock
++    /// Caps Lock or a modifier key changed while typing, which then stopped.
++    case interrupted(typed: Int, of: Int)
 +
 +    var errorDescription: String? {
 +        switch self {
@@ -195,8 +199,18 @@ index 0000000..fefc391
 +            return "A modifier key (Command, Shift, Option or Control) is still held down on this Mac."
 +        case .capsLock:
 +            return "Caps Lock is on, so the VM would get the wrong letters."
++        case .interrupted(let typed, let total):
++            return "Typing stopped after \(typed) of \(total) characters: Caps Lock or a modifier key changed on this Mac. Clear what was typed in the VM, then try again."
 +        }
 +    }
++}
++
++/// The host keyboard's state that matters while typing into a guest.
++struct HostKeyState: Equatable, Sendable {
++    /// Caps Lock is on.
++    var capsLock: Bool
++    /// Command, Shift, Option or Control is held down.
++    var modifierHeld: Bool
 +}
 +
 +/// Turns text into key presses on a US keyboard layout, for typing into a VM
@@ -226,6 +240,33 @@ index 0000000..fefc391
 +            keystrokes.append(GuestKeystroke(keyCode: key.code, shift: key.shift, character: character))
 +        }
 +        return keystrokes
++    }
++
++    /// Types `keystrokes` one at a time with `send`, pausing between them.
++    /// `canType` says whether the window is still there; `hostKeys` reads the
++    /// host keyboard. The host keys are checked before every keystroke: with
++    /// Caps Lock on, or a modifier held, the guest would get other letters or
++    /// shortcuts, so typing stops at once and says how far it got (never what).
++    @MainActor
++    static func type(
++        _ keystrokes: [GuestKeystroke],
++        hostKeys: () -> HostKeyState,
++        canType: () -> Bool,
++        send: (GuestKeystroke) -> Void,
++        pause: () async throws -> Void
++    ) async throws {
++        for (index, keystroke) in keystrokes.enumerated() {
++            let keys = hostKeys()
++            if keys.capsLock || keys.modifierHeld {
++                guard index > 0 else {
++                    throw keys.capsLock ? GuestTypingError.capsLock : GuestTypingError.modifiersHeld
++                }
++                throw GuestTypingError.interrupted(typed: index, of: keystrokes.count)
++            }
++            guard canType() else { throw GuestTypingError.windowNotUp }
++            send(keystroke)
++            try await pause()
++        }
 +    }
 +
 +    /// The text without trailing line breaks, which copying a line often adds.
@@ -750,7 +791,7 @@ index 9b23063..9b35357 100644
          displayPresenter = nil
          displayContext = nil
 diff --git a/libs/lume/src/VM/VMDisplayPresenter.swift b/libs/lume/src/VM/VMDisplayPresenter.swift
-index fc2bae0..c44256f 100644
+index fc2bae0..f5445bd 100644
 --- a/libs/lume/src/VM/VMDisplayPresenter.swift
 +++ b/libs/lume/src/VM/VMDisplayPresenter.swift
 @@ -18,6 +18,8 @@ struct VMDisplayContext {
@@ -824,7 +865,7 @@ index fc2bae0..c44256f 100644
          clipboardActionTask = Task { @MainActor [weak self] in
              guard let self else { return }
              defer {
-@@ -735,6 +749,67 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
+@@ -735,6 +749,75 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
          }
      }
  
@@ -845,31 +886,39 @@ index fc2bae0..c44256f 100644
 +            guard Date() < deadline else { throw GuestTypingError.modifiersHeld }
 +            try await Task.sleep(for: .milliseconds(50))
 +        }
-+        guard !NSEvent.modifierFlags.contains(.capsLock) else { throw GuestTypingError.capsLock }
 +
 +        // VZVirtualMachineView tells which modifier key changed from the
 +        // device-dependent bits as well: with .shift alone, the guest never
 +        // sees Shift go down. 0x2 is NX_DEVICELSHIFTKEYMASK (the left Shift).
 +        let shift = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.shift.rawValue | 0x2)
-+        for keystroke in keystrokes {
-+            guard self.window === window, window.isVisible, machineView === view,
-+                  view.virtualMachine != nil
-+            else {
-+                throw GuestTypingError.windowNotUp
-+            }
-+            let flags: NSEvent.ModifierFlags = keystroke.shift ? shift : []
-+            if keystroke.shift {
-+                sendKeyEvent(.flagsChanged, keyCode: 56, flags: shift, to: view, in: window)
-+            }
-+            sendKeyEvent(.keyDown, keyCode: keystroke.keyCode, flags: flags,
-+                         characters: String(keystroke.character), to: view, in: window)
-+            sendKeyEvent(.keyUp, keyCode: keystroke.keyCode, flags: flags,
-+                         characters: String(keystroke.character), to: view, in: window)
-+            if keystroke.shift {
-+                sendKeyEvent(.flagsChanged, keyCode: 56, flags: [], to: view, in: window)
-+            }
-+            try await Task.sleep(for: .milliseconds(25))
-+        }
++        try await GuestKeyboard.type(
++            keystrokes,
++            hostKeys: {
++                let flags = NSEvent.modifierFlags
++                return HostKeyState(
++                    capsLock: flags.contains(.capsLock),
++                    modifierHeld: !flags.intersection(modifiers).isEmpty)
++            },
++            canType: { [weak self] in
++                guard let self else { return false }
++                return self.window === window && window.isVisible && self.machineView === view
++                    && view.virtualMachine != nil
++            },
++            send: { [weak self] keystroke in
++                guard let self else { return }
++                let flags: NSEvent.ModifierFlags = keystroke.shift ? shift : []
++                if keystroke.shift {
++                    sendKeyEvent(.flagsChanged, keyCode: 56, flags: shift, to: view, in: window)
++                }
++                sendKeyEvent(.keyDown, keyCode: keystroke.keyCode, flags: flags,
++                             characters: String(keystroke.character), to: view, in: window)
++                sendKeyEvent(.keyUp, keyCode: keystroke.keyCode, flags: flags,
++                             characters: String(keystroke.character), to: view, in: window)
++                if keystroke.shift {
++                    sendKeyEvent(.flagsChanged, keyCode: 56, flags: [], to: view, in: window)
++                }
++            },
++            pause: { try await Task.sleep(for: .milliseconds(25)) })
 +    }
 +
 +    private func sendKeyEvent(
@@ -917,10 +966,10 @@ index 578121a..1c072db 100644
  
 diff --git a/libs/lume/tests/SetupHelpTests.swift b/libs/lume/tests/SetupHelpTests.swift
 new file mode 100644
-index 0000000..db2cac3
+index 0000000..9db1263
 --- /dev/null
 +++ b/libs/lume/tests/SetupHelpTests.swift
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,219 @@
 +import Darwin
 +import Foundation
 +import Testing
@@ -1103,6 +1152,40 @@ index 0000000..db2cac3
 +    func noWindowRefuses() async {
 +        await #expect(throws: GuestTypingError.windowNotUp) {
 +            try await NoDisplayPresenter().typeIntoGuest([GuestKeystroke(keyCode: 0, shift: false, character: "a")])
++        }
++    }
++}
++
++// MARK: - Review fixes (PR #2)
++
++@MainActor
++@Suite("Typing stops when the host keyboard changes")
++struct TypingHostKeysTests {
++    final class Sent { var keys: [GuestKeystroke] = []; var reads = 0 }
++
++    @Test("[review 6] Caps Lock or a modifier key changing mid-typing stops it at once, without the text")
++    func stopsWhenHostKeysChange() async throws {
++        let text = "Secret-Typed-Text"
++        let keys = try GuestKeyboard.keystrokes(for: text, allowing: .setupTyping)
++        for change in [HostKeyState(capsLock: true, modifierHeld: false), HostKeyState(capsLock: false, modifierHeld: true)] {
++            let sent = Sent()
++            do {
++                try await GuestKeyboard.type(
++                    keys,
++                    hostKeys: {
++                        // Normal for the first three keystrokes, then the change.
++                        defer { sent.reads += 1 }
++                        return sent.keys.count < 3 ? HostKeyState(capsLock: false, modifierHeld: false) : change
++                    },
++                    canType: { true },
++                    send: { sent.keys.append($0) },
++                    pause: {})
++                Issue.record("typing went on after the host keys changed")
++            } catch {
++                #expect(!error.localizedDescription.contains(text))
++                #expect(error.localizedDescription.contains("3"))
++            }
++            #expect(sent.keys.count == 3)
 +        }
 +    }
 +}
