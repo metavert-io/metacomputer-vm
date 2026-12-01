@@ -10,7 +10,9 @@ keep a VM apart from your Mac:
   choose, and a stored network mode, "none", that makes a run without
   `--network` fail instead of falling back to NAT;
 - two setup helps, paste and typing, for a macOS VM's first approvals in a
-  run with no VNC server.
+  run with no VNC server;
+- a live view of a VM's display on 127.0.0.1 only (`run --vnc loopback`),
+  for your other devices through a tunnel, with a password from a file.
 
 It's [metacomputer](https://github.com/metavert-io/metacomputer)'s build of
 Lume, made by Metavert, not by Cua, and not endorsed by them. The name Lume
@@ -191,6 +193,73 @@ owner:
 - don't leave it on in everyday runs, and don't give the socket to programs
   that run in or drive the VM.
 
+## The loopback live view
+
+```bash
+mcomp-vm run my-mac --display none --vnc loopback --vnc-port 5977 \
+  --vnc-password-file ~/.lume/my-mac/vnc-pass        # mode 0600; 6-64 printable characters, no spaces
+open vnc://127.0.0.1:5977                            # or: ssh -L 5977:127.0.0.1:5977 this-mac, from another device
+```
+
+`--vnc loopback` is `--vnc disabled` in every respect (no URL or password
+published, logged or written to the guest, no `lume-config` share, no SSH to
+the guest, Paste types into the window), plus one VNC server for the VM's
+display that listens on **127.0.0.1 only**, at `--vnc-port` (1024-65535),
+with the password read once, at the start, from `--vnc-password-file` (a file
+of yours only you can read: never the command line). It works headless
+(`--display none`) or beside the window (`--display native`); `--display vnc`,
+`--vnc-password` and a password file without `loopback` are refused. `lume
+serve` and its MCP tool refuse `loopback` (its password comes from a file).
+VNC's own authentication uses the password's first 8 characters and doesn't
+encrypt: keep the port on loopback and reach it through SSH or a tunnel you
+choose.
+
+**It uses a private Apple API.** No public API serves a VM's display; this is
+Virtualization.framework's own VNC server, `_VZVNCServer` (the class Lume's
+`--vnc enabled` uses). That class has no bind address: started as Lume starts
+it, it listens on every interface. So the run starts it inside its guards and
+gives it the VM only once they hold:
+
+1. **The private classes and methods** it calls are looked up first, with the
+   Objective-C runtime (a call to one that's gone would end the process).
+2. **The loopback guard**, `libmcomp-vnc-loopback.dylib` beside the binary
+   (built by `build.sh` from `libs/lume/mcomp/vnc-loopback-guard.c` and linked
+   so dyld loads it at launch), interposes Network.framework's
+   `nw_parameters_set_local_endpoint`, `nw_listener_create` and
+   `nw_listener_create_with_port`: while armed, around this server's start
+   only, any local address but a loopback one becomes 127.0.0.1, with the same
+   port. Every other call goes through unchanged. The run checks that the
+   interposer takes effect (a wildcard address set and read back) before it
+   arms it.
+3. **The listeners are read back** from the kernel (libproc): at least one on
+   the port, every one on 127.0.0.1 or ::1. Anything else stops the server
+   and the run, before the VM is attached.
+
+**If Apple changes them:** a missing class or method refuses before anything is
+made. A change in how the server binds that the guard doesn't see is stopped by
+the listener check, and the run fails, saying why: for that moment a listener on
+another address would have existed, with the password and showing nothing (no
+VM attached yet). That's why metacomputer runs the check below first.
+(Network.framework refuses a listener on a port another socket has bound, so the
+port can't be held on every address beforehand.)
+
+**Apple's server can end the run.** Seen here, each a trap in
+Virtualization.framework that ends the run's process, and the VM with it (as a
+power cut): a client whose SetEncodings leaves out the DesktopSize
+pseudo-encoding (-223; Screen Sharing's and Lume's own clients send it), and a
+connection that comes after another one went away before finishing its
+handshake. The second needs no password: any program on this Mac that can
+reach the port can stop the VM that way (a denial of service; nothing is
+reachable through it). Clients that finish their handshake, one at a time or
+several at once, and a refused password, leave it running.
+
+`mcomp-vm vnc-loopback-check` (not in the help) runs the server inside its
+guards with no VM, on a free port, with a throwaway password, checks that it
+greets a client on 127.0.0.1 and that this Mac's other IPv4 addresses don't
+reach it (refused, or dropped by a firewall), and stops it: metacomputer runs
+it before every start and, when it fails, runs the VM without a live view.
+`./build.sh --test` runs it too.
+
 ## Install
 
 Needs an Apple-silicon Mac, git, and Swift (Apple's Command Line Tools:
@@ -230,7 +299,7 @@ The patches:
 - `0001-run-host-sharing-flags.patch`: `--no-share-clipboard`,
   `--no-share-audio`, `--no-share-rosetta` and `--no-host-sharing`.
 - `0002-mcomp-vm-name-and-version.patch`: the name and version the binary
-  shows (`mcomp-vm` and `0.7.2-mcomp.3`), with no change to its storage,
+  shows (`mcomp-vm` and `0.7.2-mcomp.4`), with no change to its storage,
   settings, environment variables or API.
 - `0003-native-window-honours-sharing-flags.patch`: `--no-share-folders`,
   and the VM window following the sharing flags.
@@ -240,19 +309,22 @@ The patches:
   `--setup-typing-socket` and `type`.
 - `0006-network-none-fails-closed.patch`: network "none"
   (`create --network none`, `set --network`, and `--isolated-install`).
+- `0007-loopback-live-view.patch`: `run --vnc loopback`, `--vnc-password-file`,
+  the loopback guard's source and the hidden `vnc-loopback-check`.
 
 The binary is signed locally (ad hoc) with Lume's own virtualization
-entitlement, the way Lume's `install-local.sh` builds it.
+entitlement, the way Lume's `install-local.sh` builds it; the loopback guard
+library beside it is signed ad hoc too.
 
 ## Versions
 
 A version is the Lume version, then `-mcomp.` and mcomp-vm's revision:
-**0.7.2-mcomp.3** is Lume 0.7.2 with this repository's six patches, tagged
-`v0.7.2-mcomp.3`. The revision goes up with every release.
+**0.7.2-mcomp.4** is Lume 0.7.2 with this repository's seven patches, tagged
+`v0.7.2-mcomp.4`. The revision goes up with every release.
 
 `mcomp-vm --version` prints the version. `BUILD_INFO` in the install folder
 (`~/.local/share/mcomp-vm`) records it, with the Lume tag and commit and a
-checksum of each patch.
+checksum of each patch and of the loopback guard library.
 
 ## License
 

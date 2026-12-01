@@ -38,6 +38,17 @@ release plus patches:
     `set --network`, stored by `create --isolated-install`): a run of such
     a VM without `--network` is refused, so it never falls back to NAT.
     `run --network none` is refused.
+  - `0007`: the loopback live view, `run --vnc loopback --vnc-port PORT
+    --vnc-password-file FILE`: Virtualization's own VNC server (the private
+    `_VZVNCServer`) on 127.0.0.1 only, inside its guards (the private
+    classes looked up first; the loopback guard library's interposers on
+    `nw_parameters_set_local_endpoint`, `nw_listener_create` and
+    `nw_listener_create_with_port`, checked to take effect, armed around its
+    start; the process's listeners read back with libproc), the VM attached
+    only once they hold; otherwise exactly `--vnc disabled`. `lume serve` and MCP
+    refuse it. The hidden `vnc-loopback-check` runs it with no VM. The
+    guard's C source is `libs/lume/mcomp/vnc-loopback-guard.c` (outside
+    SwiftPM's targets: `build.sh` builds it).
 - Everything else stays Lume's, and users depend on it: the `~/.lume` VM
   storage, the settings file (`~/.config/lume/config.yaml`), the `LUME_*`
   environment variables, the `lume serve` API, `Lume.Version.current` (the
@@ -52,7 +63,7 @@ release plus patches:
 | --- | --- |
 | `UPSTREAM` | the Lume release (repository, tag, exact commit, version) and `MCOMP_REVISION`; sourced by `build.sh` |
 | `patches/` | `000N-*.patch`, applied in order; each adds its unit tests |
-| `build.sh` | clone the tag, refuse any other commit, apply the patches, optionally run their tests, `swift build -c release`, ad-hoc sign with Lume's `lume.local.entitlements`, check the binary, write `BUILD_INFO` |
+| `build.sh` | clone the tag, refuse any other commit, apply the patches, optionally run their tests, build the loopback guard library (`clang`), `swift build -c release` linked to it, ad-hoc sign both (the binary with Lume's `lume.local.entitlements`), check the binary (with `--test`, its `vnc-loopback-check` too), write `BUILD_INFO` |
 | `install.sh` | build if `UPSTREAM` or a patch changed (`dist/.inputs`), copy to `~/.local/share/mcomp-vm`, write the `~/.local/bin/mcomp-vm` wrapper; `--uninstall` removes both |
 | `scripts/check-public.sh` | pre-publication check, a copy of a shared script: replace it with a newer copy, don't edit it here |
 | `NOTICE` | Lume's MIT license notice |
@@ -62,8 +73,8 @@ release plus patches:
 ## Build and test
 
 ```bash
-./build.sh            # dist/mcomp-vm/: lume, lume_lume.bundle, BUILD_INFO
-./build.sh --test     # the same, after running the patches' unit tests
+./build.sh            # dist/mcomp-vm/: lume, libmcomp-vnc-loopback.dylib, lume_lume.bundle, BUILD_INFO
+./build.sh --test     # the same, after running the patches' unit tests, then vnc-loopback-check
 ```
 
 Both need the network (the Lume clone and SwiftPM's dependencies) and Swift
@@ -82,11 +93,15 @@ the whole suite only on a Mac whose Lume setup you can afford to disturb.
 `$LUME_VERSION-mcomp.$MCOMP_REVISION`, `run --help` lists
 `--no-host-sharing`, `--no-share-folders` and `--setup-typing-socket`,
 `create --help` lists `--isolated-install`, `setup --help` lists `--no-boot`,
-`set --help` lists `--network` and `type --help` runs. To look at the binary yourself (all read-only):
+`set --help` lists `--network`, `type --help` runs, `run --help` lists
+`--vnc-password-file` and the binary names the loopback guard as a library
+it loads at launch. `--test` then runs `vnc-loopback-check` on the built
+binary: Virtualization's VNC server inside its guards, no VM, a free port of
+127.0.0.1 for a moment (never another address). To look at the binary yourself (all read-only):
 
 ```bash
 export LUME_TELEMETRY_ENABLED=0
-dist/mcomp-vm/lume --version        # 0.7.2-mcomp.3
+dist/mcomp-vm/lume --version        # 0.7.2-mcomp.4
 dist/mcomp-vm/lume run --help       # banner, "USAGE: mcomp-vm run ...", the --no-share-* flags
 dist/mcomp-vm/lume ls               # lists the VMs in ~/.lume
 cat dist/mcomp-vm/BUILD_INFO
@@ -140,6 +155,23 @@ Things that bit before:
   names with `MacOSOfflineSetupPatcher.volumeFolded`.
 - "Is the VM stopped?" means the run lock on its config file is free;
   `isRunning` guesses from DHCP leases and ping.
+- `_VZVNCServer` (private) has no bind address: it binds `::`/0.0.0.0
+  through Network.framework. dyld applies an `__interpose` section only from
+  a library loaded at launch (not the main executable, not `dlopen`), which
+  is why the loopback guard is a separate dylib, linked with
+  `-needed_library`. Holding the port first doesn't work: Network.framework
+  (NECP) refuses a listener on a port any socket has bound, whatever its
+  address; Seatbelt can't tell a loopback bind from a wildcard one either
+  (`(local ip "localhost:*")` matches both). The unit tests
+  can't load the guard (the test bundle is loaded with `dlopen`):
+  `vnc-loopback-check` on the built binary is its test.
+- `_VZVNCServer` traps (ending the run, the VM with it) on a SetEncodings
+  without DesktopSize (-223) and on a connection that follows one that left
+  before its handshake; with no VM given, a client's late disconnect crashes
+  it too (the check exits before). Give it the VM before `start`, as Lume
+  does. A front door that does the VNC handshake itself (CommonCrypto's DES)
+  and connects to Apple's server only for a client that passed would keep
+  the second case out; not built.
 - A fresh disk's `/private/var/db/dslocal/nodes/Default` has no search bit
   (`drw-------`): nothing under it is visible from the host until
   `ensureDirectoryExecutable` runs.
@@ -195,6 +227,13 @@ this repository's `install.sh`.
 - The typing channel is for setup only: keystrokes through it look like real
   hardware to macOS. Never expose it through `serve`, the MCP server or any
   other API, and never start a socket unless a run asks for one.
+- The loopback live view: metacomputer runs macOS VMs with `run --vnc
+  loopback --vnc-port PORT --vnc-password-file FILE` once `run --help` lists
+  `--vnc-password-file` and `vnc-loopback-check` exits 0 (else with `--vnc
+  disabled`), and its host agent relays a VM's live view only to a run whose
+  command line has `run NAME`, `--vnc loopback` and `--vnc-port PORT`. Keep
+  those words, the 127.0.0.1-only listener and the check's exit status. Never
+  publish its password or URL (`lume ls`, the session file, logs, the guest).
 - metacomputer relies on these, so keep them working: `BUILD_INFO`'s
   `upstream=lume-v<version> <commit>` line; `run --help` listing
   `--no-host-sharing`; `--version` output containing the Lume version
