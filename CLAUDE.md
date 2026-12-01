@@ -47,11 +47,14 @@ release plus patches:
     on a free loopback port inside its guards (the private classes looked up
     first; the loopback guard library's interposers on
     `nw_parameters_set_local_endpoint`, `nw_listener_create` and
-    `nw_listener_create_with_port`, checked to take effect, armed around its
-    start; its wrapper on `nw_listener_set_new_connection_handler`, which lets
-    through only the front door's listed source ports; the process's
-    listeners read back with libproc), the VM attached only once they hold;
-    otherwise exactly `--vnc disabled`. `lume serve` and MCP refuse it. The
+    `nw_listener_create_with_port`, checked to take effect: the endpoint
+    rewrite armed around its start, the listener rewrite and the filter for
+    the live view's whole life; its wrapper on
+    `nw_listener_set_new_connection_handler`, which lets through only the
+    front door's listed source ports; the process's listeners read back with
+    libproc, then every 5 s), the VM started only once they hold (a saved
+    state: the checks with no VM before it's used; a resumed VM isn't stopped
+    for the live view); otherwise exactly `--vnc disabled`. `lume serve` and MCP refuse it. The
     hidden `vnc-loopback-check` runs it with no VM, a viewer through to
     ServerInit. The guard's C source is `libs/lume/mcomp/vnc-loopback-guard.c`
     (outside SwiftPM's targets: `build.sh` builds it).
@@ -187,7 +190,12 @@ Things that bit before:
   `port`), sets its handler with `nw_listener_set_new_connection_handler`
   (the filter wraps it; a listener given a handler any other way fails the
   run's "wrapped" check), greets with `RFB 003.008`, offers VNC
-  authentication, and with no VM still answers ServerInit (1280x720).
+  authentication, and with no VM still answers ServerInit (1280x720). With
+  no VM, a viewer that leaves crashes it a while later (seen within 90 s;
+  not with no viewer, nor with one still connected): vnc-loopback-check's
+  viewer is its last step and stays connected until the process exits.
+- Never close a connection to Apple's server halfway through its handshake
+  (the front door parks it and turns every later viewer away instead).
 - Every socket the front door uses sets `SO_NOSIGPIPE`: a write to a viewer
   that went would otherwise end the process, and the VM with it.
 - A fresh disk's `/private/var/db/dslocal/nodes/Default` has no search bit

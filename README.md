@@ -225,12 +225,27 @@ the run, that never leaves the process) through ServerInit, send the server a
 SetEncodings with DesktopSize, and then relay: the server's bytes as they are,
 the viewer's message by message, each whole, DesktopSize added to every
 SetEncodings, and any message type it doesn't know (RFB 3.8's and the common
-extensions' are known) ending that viewer's connection. It speaks RFB 3.3, 3.7
-and 3.8 to viewers, takes eight at once and gives each 10 s to authenticate.
+extensions' are known; a clipboard text's length is taken as unsigned, 1 MB at
+most, so the extended clipboard's negative lengths are refused too) ending
+that viewer's connection. It speaks RFB 3.3, 3.7 and 3.8 to viewers, takes
+eight at once and gives each 10 s to authenticate. A handshake with Apple's
+server that can't be finished (no answer in 60 s, a reply it doesn't take) is
+never closed halfway, since that's what traps the server on the next
+connection: that connection is kept open until the live view stops, and from
+then on every viewer is turned away (the VM runs on; the next run has a live
+view again).
+
+The front door's port is taken first (bound and listening), so Apple's
+server, started on a free port after it, can't be given that one.
 
 Apple's server has no bind address: started as Lume starts it, it listens on
-every interface. So the run starts it on a free port, inside its guards, and
-gives it the VM only once they hold:
+every interface. So the run starts it on a free port, inside its guards, before
+the VM starts (given the VM's object, as Lume gives it, with nothing to show
+yet), and starts the VM only once they hold. A VM with a saved state (`lume
+suspend`) runs as soon as it resumes, so its run does all of these checks first,
+with no VM, before the state is used (a run that can't serve the live view fails
+there, the state kept); once it has resumed, a live view that can't start then
+is logged, and the VM isn't stopped for it.
 
 1. **The private classes and methods** it calls are looked up first, with the
    Objective-C runtime (a call to one that's gone would end the process).
@@ -238,13 +253,19 @@ gives it the VM only once they hold:
    (built by `build.sh` from `libs/lume/mcomp/vnc-loopback-guard.c` and linked
    so dyld loads it at launch), interposes Network.framework's
    `nw_parameters_set_local_endpoint`, `nw_listener_create` and
-   `nw_listener_create_with_port`: while armed, around this server's start
-   only, any local address but a loopback one becomes 127.0.0.1, with the same
-   port. The run checks that the interposer takes effect (a wildcard address
-   set and read back) before it arms it.
+   `nw_listener_create_with_port`. Armed for the live view's whole life, from
+   its start until it stops, a listener's local address, unless it's a loopback
+   one, becomes 127.0.0.1 with the same port, so a listener the server makes
+   again later (after a network change, say) is held the same way; the first
+   call's wildcard addresses are rewritten only around the server's start
+   (parameters are set that way for outgoing connections too). The run checks
+   that the interposer takes effect (a wildcard address set and read back)
+   before it arms it.
 3. **The connection filter**: the same library interposes
    `nw_listener_set_new_connection_handler` and wraps the handler of every
-   listener made while it was armed. A connection reaches Apple's server only
+   listener made while it was armed (kept, retained, until the live view stops:
+   32 at most, one more refused and the run failed). A connection reaches
+   Apple's server only
    when it comes from 127.0.0.1 and from a source port the front door listed
    for it just before connecting (each listed once, for 10 s); any other is
    cancelled before the server's code sees it. So no other program on this Mac
@@ -254,10 +275,15 @@ gives it the VM only once they hold:
 4. **The listeners are read back** from the kernel (libproc): every one the
    run holds on 127.0.0.1 or ::1, the front door's and the server's among
    them, and none other new since the start began (one the filter might not
-   cover). Anything else stops everything and the run, before the VM is
-   attached.
+   cover). Anything else stops everything and the run, before the VM starts.
+   While the live view lives, they're read back every 5 s: one off loopback
+   stops the live view (the VM runs on), saying so.
 
-Every other Network.framework call goes through unchanged.
+While armed, the guard acts on every Network.framework listener of the
+process, not only Apple's server's: in a `--vnc loopback` run there is no other
+(Lume's own VNC server is off, `serve` refuses loopback and uses SwiftNIO, the
+vsock forwarder and the front door use plain sockets). Every call while it's
+disarmed, and every other Network.framework call, goes through unchanged.
 
 **If Apple changes them:** a missing class or method refuses before anything is
 made. A change in how the server binds or takes connections that the guard
@@ -288,11 +314,15 @@ still has its traps; the front door and the filter keep everything that set
 them off away from it. VNC's authentication is weak and doesn't encrypt.
 
 `mcomp-vm vnc-loopback-check` (not in the help) starts the live view as a run
-does, with no VM, on a free port and a throwaway password; takes a viewer
-through the front door to Apple's server's ServerInit, has a wrong password
-turned away, checks that this Mac's other IPv4 addresses reach neither port
-(refused, or dropped by a firewall), and stops it: metacomputer runs it before
-every start and, when it fails, runs the VM without a live view.
+does, with no VM, on a free port and a throwaway password; has a wrong
+password turned away; checks that this Mac's other IPv4 addresses reach
+neither port (a connection made at all counts as reached; refused, or dropped
+by a firewall, doesn't); checks that a listener made after the start is held
+to 127.0.0.1 and filtered too; and last takes a viewer through the front door
+to Apple's server's ServerInit and exits with it still connected (with no VM,
+Apple's server crashes a while after a viewer leaves: seen within 90 s, never
+with one still there). metacomputer runs it before every start and, when it
+fails, runs the VM without a live view.
 `./build.sh --test` runs it too.
 
 ## Install
