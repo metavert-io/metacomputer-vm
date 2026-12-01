@@ -1,0 +1,1112 @@
+From: Metavert LLC <jon@metavert.io>
+Subject: [PATCH] Loopback live view: run --vnc loopback, on 127.0.0.1 only
+
+`run --vnc loopback --vnc-port PORT --vnc-password-file FILE` serves the
+VM's display with Virtualization.framework's own VNC server (the private
+class _VZVNCServer, which `--vnc enabled` uses too) on 127.0.0.1:PORT
+only, with a password read once from an owner-only file. Otherwise the
+run is `--vnc disabled`: no URL or password published, logged or
+written to the guest, no lume-config share, no SSH to the guest.
+
+The private server has no bind address and listens on every interface,
+so it starts inside its guards, with no VM attached until they hold:
+the private classes and methods are looked up first; a library loaded
+at launch (mcomp/vnc-loopback-guard.c, built by build.sh as
+libmcomp-vnc-loopback.dylib) interposes Network.framework's
+nw_parameters_set_local_endpoint, nw_listener_create and
+nw_listener_create_with_port and, while armed around the server's start,
+makes any local address but a loopback one 127.0.0.1 with the same
+port (checked to take effect before it's armed); then this process's
+listeners on the port are read back (libproc) and must all be 127.0.0.1
+or ::1. Any failure stops the server and the run. A binary without the
+library refuses loopback.
+
+`lume serve` and its MCP tool refuse "loopback" (its password comes from
+a file). A hidden `vnc-loopback-check` runs the server inside its guards
+with no VM, for build checks. Lume's `enabled` and `disabled` don't change.
+---
+ libs/lume/mcomp/vnc-loopback-guard.c          | 145 ++++++++++
+ libs/lume/src/Commands/Run.swift              |  24 +-
+ libs/lume/src/Commands/VNCLoopbackCheck.swift | 108 +++++++
+ libs/lume/src/LumeController.swift            |  10 +-
+ libs/lume/src/Server/MCPServer.swift          |   4 +-
+ libs/lume/src/Server/Requests.swift           |   4 +-
+ libs/lume/src/Utils/CommandRegistry.swift     |   1 +
+ libs/lume/src/VM/VM.swift                     |  46 ++-
+ libs/lume/src/VM/VNCPolicy.swift              |  41 ++-
+ libs/lume/src/VNC/LoopbackVNCServer.swift     | 268 ++++++++++++++++++
+ libs/lume/tests/LoopbackVNCTests.swift        | 217 ++++++++++++++
+ libs/lume/tests/Mocks/MockVM.swift            |   5 +-
+ 12 files changed, 855 insertions(+), 18 deletions(-)
+ create mode 100644 libs/lume/mcomp/vnc-loopback-guard.c
+ create mode 100644 libs/lume/src/Commands/VNCLoopbackCheck.swift
+ create mode 100644 libs/lume/src/VNC/LoopbackVNCServer.swift
+ create mode 100644 libs/lume/tests/LoopbackVNCTests.swift
+
+diff --git a/libs/lume/mcomp/vnc-loopback-guard.c b/libs/lume/mcomp/vnc-loopback-guard.c
+new file mode 100644
+index 0000000..443fb00
+--- /dev/null
++++ b/libs/lume/mcomp/vnc-loopback-guard.c
+@@ -0,0 +1,145 @@
++// mcomp-vm's loopback guard for `run --vnc loopback` (src/VNC/LoopbackVNCServer.swift).
++//
++// Virtualization.framework's VNC server (_VZVNCServer, a private class) has no bind address: it asks Network.framework
++// for a listener on 0.0.0.0, every interface. This library, loaded at launch beside the binary (build.sh links it as
++// a needed library), interposes Network.framework's calls that set where a listener listens. While the Swift side has
++// armed it, around that one server's start:
++//   - nw_parameters_set_local_endpoint: a wildcard local endpoint (0.0.0.0 or ::) becomes 127.0.0.1, same port;
++//   - nw_listener_create: parameters whose local endpoint isn't a loopback address (none, a wildcard, another address)
++//     are given 127.0.0.1 with the port they named, before the listener is made;
++//   - nw_listener_create_with_port: the parameters are given 127.0.0.1 with that port, and the listener is made from
++//     them alone.
++// Every call while it's disarmed, and every other call, goes through unchanged.
++//
++// This is not the only guard: LoopbackVNCServer reads this process's listeners back before the VM is attached, and
++// stops the server and the run unless every listener on the port is on 127.0.0.1 or ::1 (a bind this library can't
++// see, such as a plain socket, would be caught there).
++//
++// dyld honours interposing only in images loaded at launch (not dlopen, not the main executable itself), and the
++// interposer's own calls below reach the original functions. The Swift side finds these functions with dlsym (a binary
++// without this library refuses `--vnc loopback`) and checks that the interposing works before it arms it.
++#include <Network/Network.h>
++#include <netinet/in.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <string.h>
++
++static atomic_int armed = 0;
++static atomic_long rewrites = 0;
++
++#define MCOMP_EXPORT __attribute__((visibility("default"))) __attribute__((used))
++
++MCOMP_EXPORT int mcomp_vnc_loopback_guard_version(void) { return 2; }
++MCOMP_EXPORT void mcomp_vnc_loopback_guard_arm(int on) { atomic_store(&armed, on ? 1 : 0); }
++MCOMP_EXPORT long mcomp_vnc_loopback_guard_rewrites(void) { return atomic_load(&rewrites); }
++
++static nw_endpoint_t loopback_port(uint16_t port) {
++    struct sockaddr_in lo;
++    memset(&lo, 0, sizeof lo);
++    lo.sin_len = sizeof lo;
++    lo.sin_family = AF_INET;
++    lo.sin_port = htons(port);
++    lo.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    return nw_endpoint_create_address((const struct sockaddr *)&lo);
++}
++
++// 1: a loopback address endpoint (127.0.0.0/8 or ::1); 0: anything else (a wildcard, another address, a name).
++static int is_loopback(nw_endpoint_t ep) {
++    if (ep == NULL || nw_endpoint_get_type(ep) != nw_endpoint_type_address) return 0;
++    const struct sockaddr *sa = nw_endpoint_get_address(ep);
++    if (sa == NULL) return 0;
++    if (sa->sa_family == AF_INET && sa->sa_len >= sizeof(struct sockaddr_in)) {
++        struct sockaddr_in in;
++        memcpy(&in, sa, sizeof in);
++        return (ntohl(in.sin_addr.s_addr) >> 24) == 127;
++    }
++    if (sa->sa_family == AF_INET6 && sa->sa_len >= sizeof(struct sockaddr_in6)) {
++        struct sockaddr_in6 in6;
++        memcpy(&in6, sa, sizeof in6);
++        return IN6_IS_ADDR_LOOPBACK(&in6.sin6_addr);
++    }
++    return 0;
++}
++
++// The loopback endpoint for a wildcard one (a new reference, released by the caller), or NULL to leave it as it is.
++static nw_endpoint_t loopback_for_wildcard(nw_endpoint_t ep) {
++    if (nw_endpoint_get_type(ep) == nw_endpoint_type_address) {
++        const struct sockaddr *sa = nw_endpoint_get_address(ep);
++        if (sa == NULL) return NULL;
++        if (sa->sa_family == AF_INET && sa->sa_len >= sizeof(struct sockaddr_in)) {
++            struct sockaddr_in in;
++            memcpy(&in, sa, sizeof in);
++            return in.sin_addr.s_addr == htonl(INADDR_ANY) ? loopback_port(ntohs(in.sin_port)) : NULL;
++        }
++        if (sa->sa_family == AF_INET6 && sa->sa_len >= sizeof(struct sockaddr_in6)) {
++            struct sockaddr_in6 in6;
++            memcpy(&in6, sa, sizeof in6);
++            return IN6_IS_ADDR_UNSPECIFIED(&in6.sin6_addr) ? loopback_port(ntohs(in6.sin6_port)) : NULL;
++        }
++        return NULL;
++    }
++    if (nw_endpoint_get_type(ep) == nw_endpoint_type_host) {
++        const char *host = nw_endpoint_get_hostname(ep);
++        if (host == NULL || (host[0] != '\0' && strcmp(host, "0.0.0.0") != 0 && strcmp(host, "::") != 0)) return NULL;
++        return loopback_port(nw_endpoint_get_port(ep));
++    }
++    return NULL;
++}
++
++static void guarded_set_local_endpoint(nw_parameters_t parameters, nw_endpoint_t endpoint) {
++    if (endpoint != NULL && atomic_load(&armed)) {
++        nw_endpoint_t lo = loopback_for_wildcard(endpoint);
++        if (lo != NULL) {
++            nw_parameters_set_local_endpoint(parameters, lo);
++            nw_release(lo);
++            atomic_fetch_add(&rewrites, 1);
++            return;
++        }
++    }
++    nw_parameters_set_local_endpoint(parameters, endpoint);
++}
++
++// Armed: the parameters' local endpoint made a loopback one (127.0.0.1, with the port it names, else PORT).
++static void make_loopback(nw_parameters_t parameters, uint16_t port) {
++    nw_endpoint_t ep = nw_parameters_copy_local_endpoint(parameters);
++    if (is_loopback(ep)) {
++        nw_release(ep);
++        return;
++    }
++    if (ep != NULL) {
++        if (nw_endpoint_get_type(ep) == nw_endpoint_type_address || nw_endpoint_get_type(ep) == nw_endpoint_type_host) {
++            uint16_t p = nw_endpoint_get_port(ep);
++            if (p != 0) port = p;
++        }
++        nw_release(ep);
++    }
++    nw_endpoint_t lo = loopback_port(port);
++    nw_parameters_set_local_endpoint(parameters, lo);
++    nw_release(lo);
++    atomic_fetch_add(&rewrites, 1);
++}
++
++static nw_listener_t guarded_listener_create(nw_parameters_t parameters) {
++    if (parameters != NULL && atomic_load(&armed)) make_loopback(parameters, 0);
++    return nw_listener_create(parameters);
++}
++
++static nw_listener_t guarded_listener_create_with_port(const char *port, nw_parameters_t parameters) {
++    if (parameters != NULL && port != NULL && atomic_load(&armed)) {
++        unsigned long p = 0;
++        if (sscanf(port, "%lu", &p) == 1 && p > 0 && p < 65536) {
++            make_loopback(parameters, (uint16_t)p);
++            return nw_listener_create(parameters);
++        }
++    }
++    return nw_listener_create_with_port(port, parameters);
++}
++
++__attribute__((used)) static const struct {
++    const void *replacement;
++    const void *original;
++} mcomp_interposers[] __attribute__((section("__DATA,__interpose"))) = {
++    {(const void *)(unsigned long)&guarded_set_local_endpoint, (const void *)(unsigned long)&nw_parameters_set_local_endpoint},
++    {(const void *)(unsigned long)&guarded_listener_create, (const void *)(unsigned long)&nw_listener_create},
++    {(const void *)(unsigned long)&guarded_listener_create_with_port, (const void *)(unsigned long)&nw_listener_create_with_port},
++};
+diff --git a/libs/lume/src/Commands/Run.swift b/libs/lume/src/Commands/Run.swift
+index ff6534f..c450467 100644
+--- a/libs/lume/src/Commands/Run.swift
++++ b/libs/lume/src/Commands/Run.swift
+@@ -69,7 +69,7 @@ struct Run: AsyncParsableCommand {
+     @Option(
+         name: .customLong("vnc"),
+         help:
+-            "VNC server policy: 'enabled' (default) or 'disabled'. 'disabled' starts the VM with no VNC listener and reports a null vncUrl."
++            "VNC server policy: 'enabled' (default), 'disabled' or 'loopback'. 'disabled' starts the VM with no VNC listener and reports a null vncUrl. 'loopback' is 'disabled' plus one live view on 127.0.0.1:--vnc-port only, with the password in --vnc-password-file."
+     )
+     var vnc: VNCPolicy = .enabled
+ 
+@@ -83,6 +83,14 @@ struct Run: AsyncParsableCommand {
+         help: "Password for the VNC server. Defaults to a random passphrase")
+     var vncPassword: String?
+ 
++    @Option(
++        name: [.customLong("vnc-password-file")],
++        help: ArgumentHelp(
++            "With '--vnc loopback': a file only you can read (mode 0600) holding the live view's password, 6 to 64 printable characters without spaces (VNC uses the first 8). Read once at the start; never logged.",
++            valueName: "path"),
++        completion: .file())
++    var vncPasswordFile: String?
++
+     @Option(help: "For MacOS VMs only, boot into the VM in recovery mode")
+     var recoveryMode: Bool = false
+ 
+@@ -226,6 +234,15 @@ struct Run: AsyncParsableCommand {
+             throw ValidationError(
+                 "'--vnc disabled' starts no VNC server, so it cannot be combined with '\(option)'.")
+         }
++        if let problem = VNCPolicy.loopbackProblem(
++            policy: vnc,
++            displayMode: DisplayMode.resolve(requested: display, noDisplay: noDisplay),
++            vncPort: vncPort,
++            vncPassword: vncPassword,
++            vncPasswordFile: vncPasswordFile
++        ) {
++            throw ValidationError("\(problem).")
++        }
+         try parsedNetworkMode?.checkRunnable()
+         if setupTypingSocket?.isEmpty == true {
+             throw ValidationError("'--setup-typing-socket' needs a path in the VM's directory.")
+@@ -256,6 +273,8 @@ struct Run: AsyncParsableCommand {
+ 
+     @MainActor
+     private func runVM(displayMode: DisplayMode) async throws {
++        // The loopback live view's password: read now, before anything starts, so the file can go once the run is up.
++        let loopbackPassword = try vnc.servesLoopback ? vncPasswordFile.map(LoopbackVNCPassword.read(file:)) : nil
+         try await LumeController().runVM(
+             name: name,
+             noDisplay: noDisplay,
+@@ -276,7 +295,8 @@ struct Run: AsyncParsableCommand {
+             clipboard: clipboard,
+             vncPolicy: vnc,
+             hostSharing: hostSharing,
+-            setupTypingSocket: setupTypingSocket
++            setupTypingSocket: setupTypingSocket,
++            loopbackVNCPassword: loopbackPassword
+         )
+     }
+ }
+diff --git a/libs/lume/src/Commands/VNCLoopbackCheck.swift b/libs/lume/src/Commands/VNCLoopbackCheck.swift
+new file mode 100644
+index 0000000..256e7d9
+--- /dev/null
++++ b/libs/lume/src/Commands/VNCLoopbackCheck.swift
+@@ -0,0 +1,108 @@
++import ArgumentParser
++import Darwin
++import Foundation
++
++/// A check of `run --vnc loopback` on this Mac, with no VM: Virtualization's VNC server started inside the loopback
++/// guards (LoopbackVNCServer) on a free port of 127.0.0.1 with a throwaway password, a viewer's connection there
++/// greeted by it, the same port on each of this Mac's other IPv4 addresses not reached (refused, or dropped by a
++/// firewall: 1.5 s), then stopped. `build.sh --test`
++/// runs it against the built binary: the guard library loaded at launch, and the private class still serving.
++/// Not listed in help.
++struct VNCLoopbackCheck: AsyncParsableCommand {
++    static let configuration = CommandConfiguration(
++        commandName: "vnc-loopback-check",
++        abstract: "Check that '--vnc loopback' serves on 127.0.0.1 only (no VM; for build checks)",
++        shouldDisplay: false
++    )
++
++    init() {}
++
++    @MainActor
++    func run() async throws {
++        let port = try Self.freeLoopbackPort()
++        let password = String((0..<12).map { _ in "abcdefghijkmnopqrstuvwxyz23456789".randomElement()! })
++        let server = try await LoopbackVNCServer.start(port: port, password: password)
++        defer { server.stop() }
++        // Off the main actor: the server's own work runs on the main queue.
++        let banner = await Task.detached { Self.greeting(host: "127.0.0.1", port: port) }.value
++        guard let banner, banner.hasPrefix("RFB 003.") else {
++            throw ValidationError("127.0.0.1:\(port) didn't answer as a VNC server")
++        }
++        let others = Self.otherIPv4Addresses()
++        let reached = await Task.detached { others.filter { Self.greeting(host: $0, port: port) != nil } }.value
++        guard reached.isEmpty else {
++            throw ValidationError("the live view answered on \(reached.joined(separator: ", ")):\(port), not only 127.0.0.1")
++        }
++        print("ok: the loopback live view listened on 127.0.0.1:\(port) only "
++            + "(\(banner.trimmingCharacters(in: .whitespacesAndNewlines)); \(others.count) other address(es) not reached)")
++    }
++
++    static func freeLoopbackPort() throws -> Int {
++        let fd = socket(AF_INET, SOCK_STREAM, 0)
++        guard fd >= 0 else { throw ValidationError("no socket") }
++        defer { close(fd) }
++        var address = sockaddr_in()
++        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
++        address.sin_family = sa_family_t(AF_INET)
++        address.sin_addr.s_addr = inet_addr("127.0.0.1")
++        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
++        let ok = withUnsafeMutablePointer(to: &address) {
++            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 && getsockname(fd, $0, &length) == 0
++            }
++        }
++        guard ok else { throw ValidationError("no free port on 127.0.0.1") }
++        return Int(UInt16(bigEndian: address.sin_port))
++    }
++
++    /// The first 12 bytes a server at HOST:PORT sends (a VNC server's "RFB 003.00x"), or nil when it can't be reached.
++    nonisolated static func greeting(host: String, port: Int) -> String? {
++        let fd = socket(AF_INET, SOCK_STREAM, 0)
++        guard fd >= 0 else { return nil }
++        defer { close(fd) }
++        var timeout = timeval(tv_sec: 3, tv_usec: 0)
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
++        var address = sockaddr_in()
++        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
++        address.sin_family = sa_family_t(AF_INET)
++        address.sin_port = in_port_t(UInt16(port).bigEndian)
++        guard inet_pton(AF_INET, host, &address.sin_addr) == 1 else { return nil }
++        // A connection that gets no answer at all (a firewall that drops it) counts as not reached, after 1.5 s.
++        let flags = fcntl(fd, F_GETFL)
++        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
++        let started = withUnsafePointer(to: &address) {
++            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
++            }
++        }
++        if started != 0 {
++            guard errno == EINPROGRESS else { return nil }
++            var waiting = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
++            guard poll(&waiting, 1, 1500) == 1 else { return nil }
++            var failure: Int32 = 0
++            var size = socklen_t(MemoryLayout<Int32>.size)
++            guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &failure, &size) == 0, failure == 0 else { return nil }
++        }
++        _ = fcntl(fd, F_SETFL, flags)
++        var bytes = [UInt8](repeating: 0, count: 12)
++        let n = read(fd, &bytes, bytes.count)
++        return n > 0 ? String(decoding: bytes.prefix(n), as: UTF8.self) : nil
++    }
++
++    /// This Mac's IPv4 addresses that aren't loopback (its LAN's, a VPN's), each once.
++    static func otherIPv4Addresses() -> [String] {
++        var list: UnsafeMutablePointer<ifaddrs>?
++        guard getifaddrs(&list) == 0, let first = list else { return [] }
++        defer { freeifaddrs(list) }
++        var out: [String] = []
++        for entry in sequence(first: first, next: { $0.pointee.ifa_next }) {
++            guard let sa = entry.pointee.ifa_addr, sa.pointee.sa_family == sa_family_t(AF_INET) else { continue }
++            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
++            guard getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0
++            else { continue }
++            let text = String(cString: host)
++            if !text.hasPrefix("127."), !out.contains(text) { out.append(text) }
++        }
++        return out
++    }
++}
+diff --git a/libs/lume/src/LumeController.swift b/libs/lume/src/LumeController.swift
+index a53456b..907b0d5 100644
+--- a/libs/lume/src/LumeController.swift
++++ b/libs/lume/src/LumeController.swift
+@@ -1388,10 +1388,15 @@ final class LumeController {
+         forwards: [UInt16] = [],
+         telemetryTransport: TelemetryTransport = .cli,
+         hostSharing: HostSharing = .all,
+-        setupTypingSocket: String? = nil
++        setupTypingSocket: String? = nil,
++        loopbackVNCPassword: String? = nil
+     ) async throws {
+         let normalizedName = normalizeVMName(name: name)
+         let effectiveDisplayMode = displayMode ?? (noDisplay ? .none : .vnc)
++        // `--vnc loopback` is the command line's only: a run that asks for it brings its password (read from a file).
++        if vncPolicy.servesLoopback, loopbackVNCPassword == nil {
++            throw ValidationError("'--vnc loopback' needs '--vnc-password-file'.")
++        }
+         if let option = VNCPolicy.conflictingOption(
+             policy: vncPolicy,
+             displayMode: effectiveDisplayMode,
+@@ -1553,7 +1558,8 @@ final class LumeController {
+                 vncPolicy: vncPolicy,
+                 forwards: forwards,
+                 hostSharing: hostSharing,
+-                setupTypingSocketPath: setupTypingSocket)
++                setupTypingSocketPath: setupTypingSocket,
++                loopbackVNCPassword: loopbackVNCPassword)
+             // `run` returns once the guest has stopped, including when it shut
+             // itself down, so the VM no longer runs in this process.
+             SharedVM.shared.removeVM(name: normalizedName, ifSame: vm)
+diff --git a/libs/lume/src/Server/MCPServer.swift b/libs/lume/src/Server/MCPServer.swift
+index 94516c1..e0889f9 100644
+--- a/libs/lume/src/Server/MCPServer.swift
++++ b/libs/lume/src/Server/MCPServer.swift
+@@ -686,10 +686,10 @@ final class LumeMCPServer {
+ 
+         let vncPolicy: VNCPolicy
+         if let requested = args?["vnc"]?.stringValue {
+-            guard let policy = VNCPolicy(rawValue: requested) else {
++            guard let policy = VNCPolicy(rawValue: requested), !policy.servesLoopback else {
+                 return CallTool.Result(
+                     content: [
+-                        .text("Error: 'vnc' must be 'enabled' or 'disabled', got '\(requested)'")
++                        .text("Error: 'vnc' must be 'enabled' or 'disabled', got '\(requested)' ('loopback' is for the command line)")
+                     ],
+                     isError: true)
+             }
+diff --git a/libs/lume/src/Server/Requests.swift b/libs/lume/src/Server/Requests.swift
+index b7070ba..c974e9f 100644
+--- a/libs/lume/src/Server/Requests.swift
++++ b/libs/lume/src/Server/Requests.swift
+@@ -65,9 +65,9 @@ struct RunVMRequest: Codable {
+         guard let vnc else {
+             return .enabled
+         }
+-        guard let policy = VNCPolicy(rawValue: vnc) else {
++        guard let policy = VNCPolicy(rawValue: vnc), !policy.servesLoopback else {
+             throw ValidationError(
+-                "Invalid vnc policy '\(vnc)'. Expected 'enabled' or 'disabled'.")
++                "Invalid vnc policy '\(vnc)'. Expected 'enabled' or 'disabled' ('loopback' is for the command line: its password comes from a file).")
+         }
+         return policy
+     }
+diff --git a/libs/lume/src/Utils/CommandRegistry.swift b/libs/lume/src/Utils/CommandRegistry.swift
+index 9401790..6fc46b3 100644
+--- a/libs/lume/src/Utils/CommandRegistry.swift
++++ b/libs/lume/src/Utils/CommandRegistry.swift
+@@ -31,6 +31,7 @@ enum CommandRegistry {
+             ReleaseChannelCommand.self,
+             Setup.self,
+             TypeText.self,
++            VNCLoopbackCheck.self,
+             DumpDocs.self,
+         ]
+     }
+diff --git a/libs/lume/src/VM/VM.swift b/libs/lume/src/VM/VM.swift
+index 4a4da83..592de45 100644
+--- a/libs/lume/src/VM/VM.swift
++++ b/libs/lume/src/VM/VM.swift
+@@ -93,6 +93,8 @@ class VM {
+     /// Policy of the session currently owned by this object. Cleanup needs it
+     /// because a VNC-disabled session's marker is not owned by `vncService`.
+     private var activeVNCPolicy: VNCPolicy = .enabled
++    /// `--vnc loopback`'s live view while the VM runs (LoopbackVNCServer).
++    private var loopbackVNC: LoopbackVNCServer?
+     private var activeNoVNCSession: VNCSession?
+     /// What the run in progress shares with the host (`run --no-share-*`).
+     /// The native window, the clipboard sync and live folder sharing follow it.
+@@ -268,7 +270,8 @@ class VM {
+         usbMassStoragePaths: [Path]? = nil, additionalDiskPaths: [Path]? = nil,
+         networkMode: NetworkMode? = nil, clipboard: Bool = false,
+         vncPolicy: VNCPolicy = .enabled, forwards: [UInt16] = [],
+-        hostSharing: HostSharing = .all, setupTypingSocketPath: String? = nil
++        hostSharing: HostSharing = .all, setupTypingSocketPath: String? = nil,
++        loopbackVNCPassword: String? = nil
+     ) async throws {
+         // Defense in depth: the CLI and the controller reject these combinations
+         // first, but no caller may reach a VNC-dependent path with VNC disabled.
+@@ -280,6 +283,14 @@ class VM {
+         ) {
+             throw VMError.vncDisabledConflict(option)
+         }
++        if vncPolicy.servesLoopback {
++            guard loopbackVNCPassword != nil, vncPassword == nil, displayMode != .vnc else {
++                throw VMError.internalError(
++                    "'--vnc loopback' needs its password from '--vnc-password-file' and a display other than 'vnc'")
++            }
++            try LoopbackVNCPassword.check(loopbackVNCPassword ?? "")
++            guard (1024...65535).contains(vncPort) else { throw LoopbackVNCError.badPort(vncPort) }
++        }
+         // Before anything else: a VM stored without a network runs only on
+         // one given for this run.
+         _ = try Self.runNetworkMode(
+@@ -497,12 +508,31 @@ class VM {
+                 // still records the owning process so a detached `get`/`list`
+                 // in another process can prove this VM is running.
+                 saveNoVNCSessionData(sharedDirectories: sharedDirectories)
+-                Logger.info(
+-                    "VNC disabled for this run; no VNC server will be started",
+-                    metadata: [
+-                        "name": vmDirContext.name,
+-                        "displayMode": displayMode.rawValue,
+-                    ])
++                if vncPolicy.servesLoopback, let password = loopbackVNCPassword {
++                    // The loopback live view (LoopbackVNCServer): started and
++                    // checked before the VM starts, with the VM's object as
++                    // Lume gives it. Its URL and password are published
++                    // nowhere: whoever started the run has them.
++                    guard let display = service.displayVirtualMachine else {
++                        throw LoopbackVNCError.noVirtualMachine
++                    }
++                    loopbackVNC = try await LoopbackVNCServer.start(
++                        port: vncPort, password: password, virtualMachine: display)
++                    Logger.info(
++                        "Loopback live view: 127.0.0.1 only; no other VNC listener",
++                        metadata: [
++                            "name": vmDirContext.name,
++                            "port": "\(vncPort)",
++                            "displayMode": displayMode.rawValue,
++                        ])
++                } else {
++                    Logger.info(
++                        "VNC disabled for this run; no VNC server will be started",
++                        metadata: [
++                            "name": vmDirContext.name,
++                            "displayMode": displayMode.rawValue,
++                        ])
++                }
+             }
+ 
+             // Start the VM (unless it resumed from its saved state above).
+@@ -1047,6 +1077,8 @@ class VM {
+         scopedSharedDirectoryURLs.removeAll()
+         activeSharedDirectories.removeAll()
+         vncService.stop()
++        loopbackVNC?.stop()
++        loopbackVNC = nil
+         vsockForwarder?.stop()
+         vsockForwarder = nil
+         vmDirContext.dir.clearVsockSession()
+diff --git a/libs/lume/src/VM/VNCPolicy.swift b/libs/lume/src/VM/VNCPolicy.swift
+index 1b2ac2d..1d962ca 100644
+--- a/libs/lume/src/VM/VNCPolicy.swift
++++ b/libs/lume/src/VM/VNCPolicy.swift
+@@ -7,13 +7,52 @@ import Foundation
+ /// viewer Lume opens, while the policy decides whether the remote VNC listener
+ /// exists. `enabled` is the default and preserves historic behavior for every
+ /// display mode. `disabled` is an explicit opt-in that starts no listener,
+-/// publishes no credentials, and reports a nil `vncUrl`.
++/// publishes no credentials, and reports a nil `vncUrl`. `loopback` (mcomp-vm,
++/// the command line only) is `disabled` in every other respect, plus one
++/// listener on 127.0.0.1 with a password read from an owner-only file
++/// (`LoopbackVNCServer`): no URL or credential is published or written.
+ enum VNCPolicy: String, CaseIterable, Codable, ExpressibleByArgument, Sendable {
+   case enabled
+   case disabled
++  case loopback
+ 
++  /// Lume's own VNC server and everything that comes with it (the published
++  /// URL, vnc.env in the guest): `enabled` only.
+   var isEnabled: Bool { self == .enabled }
+ 
++  /// The loopback live view (`LoopbackVNCServer`).
++  var servesLoopback: Bool { self == .loopback }
++
++  /// Why `loopback` can't be combined as given, or nil. It needs a port of its
++  /// own and an owner-only password file; never a password on the command
++  /// line, and never `--display vnc` (which opens Screen Sharing with the
++  /// password in its URL). The password file is for `loopback` only.
++  static func loopbackProblem(
++    policy: VNCPolicy,
++    displayMode: DisplayMode,
++    vncPort: Int,
++    vncPassword: String?,
++    vncPasswordFile: String?
++  ) -> String? {
++    guard policy == .loopback else {
++      return vncPasswordFile == nil
++        ? nil : "'--vnc-password-file' is for '--vnc loopback' only"
++    }
++    if vncPassword != nil {
++      return "'--vnc loopback' reads its password from '--vnc-password-file' only, never the command line"
++    }
++    if vncPasswordFile?.isEmpty ?? true {
++      return "'--vnc loopback' needs '--vnc-password-file' (an owner-only file: mode 0600)"
++    }
++    if !(1024...65535).contains(vncPort) {
++      return "'--vnc loopback' needs '--vnc-port' between 1024 and 65535"
++    }
++    if displayMode == .vnc {
++      return "'--vnc loopback' can't be combined with '--display vnc'; use 'none' or 'native'"
++    }
++    return nil
++  }
++
+   /// The option that conflicts with `disabled`, or nil when the combination is
+   /// valid. Shared by the CLI, the controller, and the HTTP/MCP surfaces so all
+   /// of them reject the same combinations.
+diff --git a/libs/lume/src/VNC/LoopbackVNCServer.swift b/libs/lume/src/VNC/LoopbackVNCServer.swift
+new file mode 100644
+index 0000000..dc01bf7
+--- /dev/null
++++ b/libs/lume/src/VNC/LoopbackVNCServer.swift
+@@ -0,0 +1,268 @@
++import Darwin
++import Dynamic
++import Foundation
++import Network
++import Virtualization
++
++/// `run --vnc loopback`: a live view of the VM's display that listens on 127.0.0.1 only, with a password read from an
++/// owner-only file.
++///
++/// It's Virtualization.framework's own VNC server, `_VZVNCServer`, which Lume's `--vnc enabled` uses too: a private
++/// class (no public API serves a VM's display). It has no bind address and listens on every interface, so this run
++/// starts it inside its guards, before the VM itself is started (it's given the VM's object, as Lume gives it, but
++/// there's nothing to see until the run starts the VM), and goes on only once they hold:
++///
++/// 1. the private classes and methods it calls are looked up first (`available()`);
++/// 2. libmcomp-vnc-loopback.dylib (beside the binary, loaded at launch) interposes Network.framework's calls that set
++///    where a listener listens; armed around the server's start only, it makes any local address but a loopback one
++///    127.0.0.1, with the same port. It's checked to be in effect before it's armed (`guardWorks()`);
++/// 3. this process's listeners are read back from the kernel (libproc): one or more on the port, and every one on
++///    127.0.0.1 or ::1, or the server is stopped and the run fails before the VM starts.
++///
++/// If Apple removes or changes the private class, the run refuses before anything is made. If it changes how the
++/// server binds in a way the guard doesn't see, the listener check stops it before the VM starts (a listener on
++/// another address would have existed for that moment, password-protected and showing nothing), and the run fails,
++/// saying why. metacomputer runs `vnc-loopback-check` (the same, with no VM and a throwaway password) before every
++/// start and runs the VM without a live view when it fails. Nothing about the live view is written anywhere: no
++/// session URL, no password in a log, no file in the guest, no SSH to it (`--vnc enabled` does all of those).
++enum LoopbackVNCError: LocalizedError, Equatable {
++    case noGuard
++    case guardNotInEffect
++    case unavailable
++    case badPort(Int)
++    case notStarted(Int)
++    case notLoopbackOnly(Int, String)
++    case cantCheck(Int)
++    case noVirtualMachine
++    case badPassword(String)
++
++    var errorDescription: String? {
++        switch self {
++        case .noGuard:
++            return "This build can't serve a loopback live view: its loopback guard (libmcomp-vnc-loopback.dylib, beside the binary) isn't loaded. Build it with build.sh."
++        case .guardNotInEffect:
++            return "This build's loopback guard is loaded but doesn't take effect (dyld didn't apply its interposer): no loopback live view. Nothing was started."
++        case .unavailable:
++            return "This Mac's Virtualization framework has no VNC server this build knows (_VZVNCServer and its initializers): no loopback live view. Nothing was started."
++        case .badPort(let port):
++            return "'--vnc loopback' needs '--vnc-port' between 1024 and 65535 (got \(port))."
++        case .notStarted(let port):
++            return "The loopback live view didn't start on 127.0.0.1:\(port) (Virtualization's VNC server didn't listen there: is the port in use?). Nothing else listens."
++        case .notLoopbackOnly(let port, let seen):
++            return "The loopback live view was stopped: Virtualization's VNC server listened on \(seen), not 127.0.0.1:\(port) only. The VM wasn't started."
++        case .cantCheck(let port):
++            return "The loopback live view was stopped: this process's listeners on port \(port) couldn't be read, so it couldn't be told that it listens on 127.0.0.1 only."
++        case .noVirtualMachine:
++            return "The loopback live view has no VM display to show."
++        case .badPassword(let why):
++            return "The live view's password \(why)."
++        }
++    }
++}
++
++/// libmcomp-vnc-loopback.dylib's functions, found at run time (a binary built without it has none of them).
++struct LoopbackGuard {
++    let arm: @convention(c) (Int32) -> Void
++    let rewrites: @convention(c) () -> Int
++
++    static func loaded() -> LoopbackGuard? {
++        let all = UnsafeMutableRawPointer(bitPattern: -2)  // RTLD_DEFAULT
++        guard let version = dlsym(all, "mcomp_vnc_loopback_guard_version"),
++            let arm = dlsym(all, "mcomp_vnc_loopback_guard_arm"),
++            let rewrites = dlsym(all, "mcomp_vnc_loopback_guard_rewrites"),
++            unsafeBitCast(version, to: (@convention(c) () -> Int32).self)() == 2
++        else { return nil }
++        return LoopbackGuard(
++            arm: unsafeBitCast(arm, to: (@convention(c) (Int32) -> Void).self),
++            rewrites: unsafeBitCast(rewrites, to: (@convention(c) () -> Int).self))
++    }
++
++    /// Whether the interposer takes effect in this process: armed, a wildcard local endpoint set on fresh parameters
++    /// (a call from this binary, into Network.framework, as Virtualization's are) reads back as 127.0.0.1 with its port.
++    /// Disarmed again either way.
++    func guardWorks() -> Bool {
++        arm(1)
++        defer { arm(0) }
++        let parameters = nw_parameters_create()
++        nw_parameters_set_local_endpoint(parameters, nw_endpoint_create_host("0.0.0.0", "47999"))
++        guard let back = nw_parameters_copy_local_endpoint(parameters),
++            nw_endpoint_get_type(back) == nw_endpoint_type_address
++        else { return false }
++        let address = nw_endpoint_get_address(back)
++        guard address.pointee.sa_family == sa_family_t(AF_INET) else { return false }
++        let ipv4 = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in.self).pointee
++        return ipv4.sin_addr.s_addr == UInt32(0x7f00_0001).bigEndian && UInt16(bigEndian: ipv4.sin_port) == 47999
++    }
++}
++
++/// This process's TCP listeners, read from the kernel (libproc): what the loopback check looks at.
++enum LoopbackListeners {
++    struct Listener: Equatable, CustomStringConvertible {
++        let family: Int32
++        let address: [UInt8]
++        let port: Int
++
++        var isLoopback: Bool {
++            family == AF_INET
++                ? address == [127, 0, 0, 1]
++                : family == AF_INET6 && address == [UInt8](repeating: 0, count: 15) + [1]
++        }
++
++        var description: String {
++            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
++            let text = address.withUnsafeBytes {
++                inet_ntop(family, $0.baseAddress, &buffer, socklen_t(buffer.count)) != nil
++                    ? String(cString: buffer) : "?"
++            }
++            return family == AF_INET6 ? "[\(text)]:\(port)" : "\(text):\(port)"
++        }
++    }
++
++    /// Every TCP socket of process `pid` in the LISTEN state, or nil when the kernel couldn't say.
++    static func tcp(pid: pid_t = getpid()) -> [Listener]? {
++        let need = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
++        guard need > 0 else { return nil }
++        let stride = MemoryLayout<proc_fdinfo>.stride
++        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(need) / stride + 32)
++        let got = fds.withUnsafeMutableBytes {
++            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
++        }
++        guard got > 0 else { return nil }
++        var out: [Listener] = []
++        for fd in fds.prefix(Int(got) / stride) where fd.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
++            var info = socket_fdinfo()
++            let size = Int32(MemoryLayout<socket_fdinfo>.size)
++            guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &info, size) == size,
++                info.psi.soi_kind == Int32(SOCKINFO_TCP)
++            else { continue }
++            let tcp = info.psi.soi_proto.pri_tcp
++            guard tcp.tcpsi_state == TSI_S_LISTEN else { continue }
++            let ini = tcp.tcpsi_ini
++            let port = Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_lport)))
++            if ini.insi_vflag & UInt8(INI_IPV4) != 0 {
++                var a = ini.insi_laddr.ina_46.i46a_addr4
++                out.append(Listener(family: AF_INET, address: withUnsafeBytes(of: &a) { Array($0) }, port: port))
++            } else {
++                var a = ini.insi_laddr.ina_6
++                out.append(Listener(family: AF_INET6, address: withUnsafeBytes(of: &a) { Array($0) }, port: port))
++            }
++        }
++        return out
++    }
++
++    /// Why `listeners` (this process's) aren't a loopback-only listener on `port`, or nil when they are: at least one
++    /// listens on the port, and every one on it is on 127.0.0.1 or ::1.
++    static func problem(_ listeners: [Listener], port: Int) -> String? {
++        let mine = listeners.filter { $0.port == port }
++        if mine.isEmpty { return "nothing" }
++        let others = mine.filter { !$0.isLoopback }
++        return others.isEmpty ? nil : others.map(\.description).joined(separator: ", ")
++    }
++}
++
++/// The live view's password: from a file that belongs to this user and only this user can read (never the command
++/// line or the environment), 6 to 64 printable ASCII characters without spaces. VNC's authentication uses its first 8.
++enum LoopbackVNCPassword {
++    static func read(file path: String) throws -> String {
++        let text: String
++        do {
++            text = try SetupSecretInput.readOwnerOnlyFile(path)
++        } catch let error as SetupSecretInputError {
++            throw LoopbackVNCError.badPassword("file can't be used: \(error.localizedDescription)")
++        }
++        try check(text)
++        return text
++    }
++
++    static func check(_ text: String) throws {
++        guard (6...64).contains(text.count) else {
++            throw LoopbackVNCError.badPassword("must be 6 to 64 characters long")
++        }
++        guard text.unicodeScalars.allSatisfy({ (0x21...0x7e).contains($0.value) }) else {
++            throw LoopbackVNCError.badPassword("may have only printable ASCII characters and no spaces")
++        }
++    }
++}
++
++/// The server itself (the type's comment above): started with no VM, checked, then given the VM.
++@MainActor
++final class LoopbackVNCServer {
++    let port: Int
++    private var server: Dynamic?
++
++    private init(port: Int, server: Dynamic) {
++        self.port = port
++        self.server = server
++    }
++
++    /// Starts the server on 127.0.0.1:`port` with `password` for `virtualMachine` (not started yet: nil for the
++    /// check, which has none), and checks it (the guards above). Throws, with nothing left listening, when any of them
++    /// doesn't hold. The VM is given before the server starts, as Lume gives it.
++    ///
++    /// Apple's server ends this process (a trap: the VM goes off with it) in two cases seen here: a client whose
++    /// SetEncodings leaves out DesktopSize (-223; Screen Sharing's and Lume's own clients send it), and a connection
++    /// that comes after another one went away before finishing its handshake. The second needs no password: any
++    /// program on this Mac that can reach the port can end the VM that way (a denial of service, no way in).
++    static func start(
++        port: Int, password: String, virtualMachine: VZVirtualMachine? = nil,
++        guardFunctions: LoopbackGuard? = LoopbackGuard.loaded()
++    ) async throws -> LoopbackVNCServer {
++        guard (1024...65535).contains(port) else { throw LoopbackVNCError.badPort(port) }
++        try LoopbackVNCPassword.check(password)
++        guard let guardFunctions else { throw LoopbackVNCError.noGuard }
++        guard available() else { throw LoopbackVNCError.unavailable }
++        guard guardFunctions.guardWorks() else { throw LoopbackVNCError.guardNotInEffect }
++        guardFunctions.arm(1)
++        defer { guardFunctions.arm(0) }
++        let before = guardFunctions.rewrites()
++        let security = Dynamic._VZVNCAuthenticationSecurityConfiguration(password: password)
++        let server = Dynamic._VZVNCServer(port: port, queue: DispatchQueue.main, securityConfiguration: security)
++        if let virtualMachine {
++            server.virtualMachine = virtualMachine
++        }
++        server.start()
++        var assigned = 0
++        for _ in 0..<100 {  // up to 5 s
++            if let p: UInt16 = server.port.asUInt16, p != 0 {
++                assigned = Int(p)
++                break
++            }
++            try? await Task.sleep(nanoseconds: 50_000_000)
++        }
++        guardFunctions.arm(0)
++        func fail(_ error: LoopbackVNCError) -> LoopbackVNCError {
++            server.stop()
++            return error
++        }
++        guard assigned == port else { throw fail(.notStarted(port)) }
++        guard let listeners = LoopbackListeners.tcp() else { throw fail(.cantCheck(port)) }
++        if let seen = LoopbackListeners.problem(listeners, port: port) {
++            throw fail(seen == "nothing" ? .notStarted(port) : .notLoopbackOnly(port, seen))
++        }
++        Logger.info(
++            "Loopback live view listening",
++            metadata: [
++                "address": "127.0.0.1:\(port)", "only": "loopback",
++                "guard": guardFunctions.rewrites() > before ? "rewrote the wildcard" : "nothing to rewrite",
++            ])
++        return LoopbackVNCServer(port: port, server: server)
++    }
++
++    /// Whether this Mac's Virtualization framework has the private classes and the methods this uses, looked up with the
++    /// Objective-C runtime before any is called (a call to one that's gone would end the process).
++    nonisolated static func available() -> Bool {
++        guard let server = NSClassFromString("_VZVNCServer") as? NSObject.Type,
++            let security = NSClassFromString("_VZVNCAuthenticationSecurityConfiguration") as? NSObject.Type
++        else { return false }
++        let serverMethods = [
++            "initWithPort:queue:securityConfiguration:", "start", "stop", "port", "setVirtualMachine:",
++        ]
++        return serverMethods.allSatisfy { server.instancesRespond(to: NSSelectorFromString($0)) }
++            && security.instancesRespond(to: NSSelectorFromString("initWithPassword:"))
++    }
++
++    func stop() {
++        server?.stop()
++        server = nil
++    }
++}
+diff --git a/libs/lume/tests/LoopbackVNCTests.swift b/libs/lume/tests/LoopbackVNCTests.swift
+new file mode 100644
+index 0000000..49395c1
+--- /dev/null
++++ b/libs/lume/tests/LoopbackVNCTests.swift
+@@ -0,0 +1,217 @@
++import ArgumentParser
++import Darwin
++import Foundation
++import Testing
++import Virtualization
++
++@testable import lume
++
++/// A free TCP port on 127.0.0.1 (bound, read, closed).
++private func freePort() throws -> Int {
++    try VNCLoopbackCheck.freeLoopbackPort()
++}
++
++/// Binds (never listens) a TCP socket of FAMILY to ADDRESS:PORT; true when the bind worked.
++private func binds(_ family: Int32, _ address: String, _ port: Int, reuseAddress: Bool) -> Bool {
++    let fd = socket(family, SOCK_STREAM, 0)
++    guard fd >= 0 else { return false }
++    defer { close(fd) }
++    var on: Int32 = 1
++    if reuseAddress { setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size)) }
++    if family == AF_INET {
++        var a = sockaddr_in()
++        a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
++        a.sin_family = sa_family_t(AF_INET)
++        a.sin_port = in_port_t(UInt16(port).bigEndian)
++        inet_pton(AF_INET, address, &a.sin_addr)
++        return withUnsafePointer(to: &a) {
++            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
++            }
++        }
++    }
++    var a = sockaddr_in6()
++    a.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
++    a.sin6_family = sa_family_t(AF_INET6)
++    a.sin6_port = in_port_t(UInt16(port).bigEndian)
++    inet_pton(AF_INET6, address, &a.sin6_addr)
++    return withUnsafePointer(to: &a) {
++        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++            bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) == 0
++        }
++    }
++}
++
++/// A short, owner-only folder for password files.
++private func privateFolder() throws -> String {
++    var template = Array("/tmp/mcvm-vnc.XXXXXX".utf8CString)
++    guard let made = mkdtemp(&template) else { throw POSIXError(.EIO) }
++    let path = String(cString: made)
++    chmod(path, 0o700)
++    return path
++}
++
++private func write(_ text: String, to path: String, mode: mode_t) throws {
++    try Data(text.utf8).write(to: URL(fileURLWithPath: path))
++    chmod(path, mode)
++}
++
++private func listener(_ family: Int32, _ bytes: [UInt8], _ port: Int) -> LoopbackListeners.Listener {
++    LoopbackListeners.Listener(family: family, address: bytes, port: port)
++}
++
++@MainActor
++@Suite("The loopback live view: run --vnc loopback")
++struct LoopbackVNCTests {
++    @Test("'loopback' is a policy of its own: no Lume VNC server, a live view on 127.0.0.1")
++    func loopbackPolicy() {
++        #expect(VNCPolicy(rawValue: "loopback") == .loopback)
++        #expect(!VNCPolicy.loopback.isEnabled)
++        #expect(VNCPolicy.loopback.servesLoopback)
++        #expect(!VNCPolicy.enabled.servesLoopback && !VNCPolicy.disabled.servesLoopback)
++        // Its options don't trip the 'disabled' conflicts (they're its own).
++        #expect(
++            VNCPolicy.conflictingOption(policy: .loopback, displayMode: .none, vncPort: 5977, vncPassword: nil) == nil)
++    }
++
++    @Test("'loopback' needs a port and an owner-only password file, never a password or --display vnc")
++    func loopbackCombinations() {
++        func problem(_ policy: VNCPolicy, _ display: DisplayMode, _ port: Int, _ pw: String?, _ file: String?) -> String? {
++            VNCPolicy.loopbackProblem(
++                policy: policy, displayMode: display, vncPort: port, vncPassword: pw, vncPasswordFile: file)
++        }
++        #expect(problem(.loopback, .none, 5977, nil, "/tmp/pw") == nil)
++        #expect(problem(.loopback, .native, 5977, nil, "/tmp/pw") == nil)
++        #expect(problem(.loopback, .none, 5977, nil, nil)?.contains("--vnc-password-file") == true)
++        #expect(problem(.loopback, .none, 5977, nil, "")?.contains("--vnc-password-file") == true)
++        #expect(problem(.loopback, .none, 0, nil, "/tmp/pw")?.contains("--vnc-port") == true)
++        #expect(problem(.loopback, .none, 80, nil, "/tmp/pw")?.contains("--vnc-port") == true)
++        #expect(problem(.loopback, .none, 5977, "secret", "/tmp/pw")?.contains("never the command line") == true)
++        #expect(problem(.loopback, .vnc, 5977, nil, "/tmp/pw")?.contains("--display vnc") == true)
++        #expect(problem(.enabled, .none, 0, nil, "/tmp/pw")?.contains("'--vnc loopback' only") == true)
++        #expect(problem(.disabled, .none, 0, nil, "/tmp/pw")?.contains("'--vnc loopback' only") == true)
++        #expect(problem(.enabled, .vnc, 0, "x", nil) == nil)
++    }
++
++    @Test("run parses --vnc loopback with its port and password file, and refuses the rest")
++    func runParsing() throws {
++        let ok = try #require(
++            try Lume.parseAsRoot([
++                "run", "vm", "--display", "none", "--vnc", "loopback", "--vnc-port", "5977",
++                "--vnc-password-file", "/tmp/x/pw",
++            ]) as? Run)
++        #expect(ok.vnc == .loopback && ok.vncPort == 5977 && ok.vncPasswordFile == "/tmp/x/pw")
++        for argv in [
++            ["run", "vm", "--vnc", "loopback", "--vnc-port", "5977"],
++            ["run", "vm", "--vnc", "loopback", "--vnc-password-file", "/tmp/x/pw"],
++            ["run", "vm", "--vnc", "loopback", "--vnc-port", "5977", "--vnc-password-file", "/tmp/x/pw",
++             "--vnc-password", "abc"],
++            ["run", "vm", "--vnc", "loopback", "--vnc-port", "5977", "--vnc-password-file", "/tmp/x/pw",
++             "--display", "vnc"],
++            ["run", "vm", "--vnc", "disabled", "--vnc-password-file", "/tmp/x/pw"],
++        ] {
++            #expect(throws: (any Error).self) { _ = try Lume.parseAsRoot(argv) }
++        }
++    }
++
++    @Test("lume serve and its MCP tool refuse 'loopback': its password comes from a file")
++    func serverRefusesLoopback() throws {
++        let request = try JSONDecoder().decode(RunVMRequest.self, from: Data(#"{"vnc": "loopback"}"#.utf8))
++        #expect(throws: (any Error).self) { _ = try request.parseVNCPolicy() }
++        let disabled = try JSONDecoder().decode(RunVMRequest.self, from: Data(#"{"vnc": "disabled"}"#.utf8))
++        #expect(try disabled.parseVNCPolicy() == .disabled)
++    }
++
++    @Test("the password file is the owner's only, read whole, and never repeated in an error")
++    func passwordFile() throws {
++        let dir = try privateFolder()
++        defer { try? FileManager.default.removeItem(atPath: dir) }
++        let good = "\(dir)/good"
++        try write("Ab3dEf7h\n", to: good, mode: 0o600)
++        #expect(try LoopbackVNCPassword.read(file: good) == "Ab3dEf7h")
++        let open = "\(dir)/open"
++        try write("Ab3dEf7h\n", to: open, mode: 0o644)
++        #expect(throws: (any Error).self) { _ = try LoopbackVNCPassword.read(file: open) }
++        let link = "\(dir)/link"
++        symlink(good, link)
++        #expect(throws: (any Error).self) { _ = try LoopbackVNCPassword.read(file: link) }
++        for bad in ["has space", "short", String(repeating: "a", count: 65), "tab\tx-long", "é-accented"] {
++            let path = "\(dir)/bad"
++            try? FileManager.default.removeItem(atPath: path)
++            try write(bad, to: path, mode: 0o600)
++            do {
++                _ = try LoopbackVNCPassword.read(file: path)
++                Issue.record("a refused password was taken")
++            } catch {
++                #expect(!error.localizedDescription.contains(bad))
++            }
++        }
++    }
++
++    @Test("the listener check: 127.0.0.1 or ::1 only, and at least one")
++    func listenerCheck() throws {
++        let p = 6123
++        let lo4 = listener(AF_INET, [127, 0, 0, 1], p)
++        let lo6 = listener(AF_INET6, [UInt8](repeating: 0, count: 15) + [1], p)
++        let any4 = listener(AF_INET, [0, 0, 0, 0], p)
++        let any6 = listener(AF_INET6, [UInt8](repeating: 0, count: 16), p)
++        let lan = listener(AF_INET, [192, 168, 4, 23], p)
++        #expect(LoopbackListeners.problem([lo4], port: p) == nil)
++        #expect(LoopbackListeners.problem([lo4, lo6], port: p) == nil)
++        #expect(LoopbackListeners.problem([lo4, listener(AF_INET, [0, 0, 0, 0], p + 1)], port: p) == nil)
++        #expect(LoopbackListeners.problem([], port: p) == "nothing")
++        #expect(LoopbackListeners.problem([listener(AF_INET, [127, 0, 0, 1], p + 1)], port: p) == "nothing")
++        #expect(LoopbackListeners.problem([lo4, any4], port: p) == "0.0.0.0:\(p)")
++        #expect(LoopbackListeners.problem([any6], port: p) == "[::]:\(p)")
++        #expect(LoopbackListeners.problem([lo4, lan], port: p) == "192.168.4.23:\(p)")
++        #expect(!listener(AF_INET, [127, 0, 0, 2], p).isLoopback)
++
++        // And what the kernel says of a real listener of this process's on 127.0.0.1.
++        let fd = socket(AF_INET, SOCK_STREAM, 0)
++        defer { close(fd) }
++        var a = sockaddr_in()
++        a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
++        a.sin_family = sa_family_t(AF_INET)
++        a.sin_addr.s_addr = inet_addr("127.0.0.1")
++        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
++        let ok = withUnsafeMutablePointer(to: &a) {
++            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                bind(fd, $0, length) == 0 && listen(fd, 1) == 0 && getsockname(fd, $0, &length) == 0
++            }
++        }
++        #expect(ok)
++        let port = Int(UInt16(bigEndian: a.sin_port))
++        let seen = try #require(LoopbackListeners.tcp())
++        #expect(seen.contains(listener(AF_INET, [127, 0, 0, 1], port)))
++        #expect(LoopbackListeners.problem(seen, port: port) == nil)
++    }
++
++    @Test("without its guard library the live view refuses, and nothing is left on the port")
++    func noGuardRefuses() async throws {
++        let port = try freePort()
++        await #expect(throws: LoopbackVNCError.noGuard) {
++            _ = try await LoopbackVNCServer.start(port: port, password: "Ab3dEf7h", guardFunctions: nil)
++        }
++        await #expect(throws: LoopbackVNCError.badPort(0)) {
++            _ = try await LoopbackVNCServer.start(port: 0, password: "Ab3dEf7h", guardFunctions: nil)
++        }
++        #expect(binds(AF_INET, "0.0.0.0", port, reuseAddress: false))
++        // (This test process wasn't linked with the guard: dlsym finds none of its functions.)
++        #expect(LoopbackGuard.loaded() == nil)
++        // And a guard whose interposer isn't in effect (functions that answer, nothing interposed): refused too.
++        let inert = LoopbackGuard(arm: { _ in }, rewrites: { 0 })
++        #expect(!inert.guardWorks())
++        await #expect(throws: LoopbackVNCError.guardNotInEffect) {
++            _ = try await LoopbackVNCServer.start(port: port, password: "Ab3dEf7h", guardFunctions: inert)
++        }
++        #expect(binds(AF_INET, "0.0.0.0", port, reuseAddress: false))
++    }
++
++    @Test("the private classes it needs are looked up before any is used")
++    func privateClassesLookedUp() {
++        // On a Mac whose Virtualization framework has them (every macOS this build runs on, today): true. A framework
++        // without them makes start() refuse (.unavailable) before anything is made.
++        _ = VZVirtualMachineConfiguration()
++        #expect(LoopbackVNCServer.available())
++    }
++}
+diff --git a/libs/lume/tests/Mocks/MockVM.swift b/libs/lume/tests/Mocks/MockVM.swift
+index 1c072db..a3cefe7 100644
+--- a/libs/lume/tests/Mocks/MockVM.swift
++++ b/libs/lume/tests/Mocks/MockVM.swift
+@@ -27,7 +27,8 @@ class MockVM: VM {
+         usbMassStoragePaths: [Path]? = nil, additionalDiskPaths: [Path]? = nil,
+         networkMode: NetworkMode? = nil, clipboard: Bool = false,
+         vncPolicy: VNCPolicy = .enabled, forwards: [UInt16] = [],
+-        hostSharing: HostSharing = .all, setupTypingSocketPath: String? = nil
++        hostSharing: HostSharing = .all, setupTypingSocketPath: String? = nil,
++        loopbackVNCPassword: String? = nil
+     ) async throws {
+         mockIsRunning = true
+         try await super.run(
+@@ -37,7 +38,7 @@ class MockVM: VM {
+             additionalDiskPaths: additionalDiskPaths,
+             networkMode: networkMode, clipboard: clipboard,
+             vncPolicy: vncPolicy, forwards: forwards, hostSharing: hostSharing,
+-            setupTypingSocketPath: setupTypingSocketPath
++            setupTypingSocketPath: setupTypingSocketPath, loopbackVNCPassword: loopbackVNCPassword
+         )
+     }
+ 
