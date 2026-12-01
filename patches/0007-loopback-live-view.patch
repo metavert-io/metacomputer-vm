@@ -2,87 +2,194 @@ From: Metavert LLC <jon@metavert.io>
 Subject: [PATCH] Loopback live view: run --vnc loopback, on 127.0.0.1 only
 
 `run --vnc loopback --vnc-port PORT --vnc-password-file FILE` serves the
-VM's display with Virtualization.framework's own VNC server (the private
-class _VZVNCServer, which `--vnc enabled` uses too) on 127.0.0.1:PORT
-only, with a password read once from an owner-only file. Otherwise the
-run is `--vnc disabled`: no URL or password published, logged or
-written to the guest, no lume-config share, no SSH to the guest.
+VM's display on 127.0.0.1:PORT only, with a password read once from an
+owner-only file. Otherwise the run is `--vnc disabled`: no URL or
+password published, logged or written to the guest, no lume-config
+share, no SSH to the guest.
 
-The private server has no bind address and listens on every interface,
-so it starts inside its guards, with no VM attached until they hold:
-the private classes and methods are looked up first; a library loaded
-at launch (mcomp/vnc-loopback-guard.c, built by build.sh as
-libmcomp-vnc-loopback.dylib) interposes Network.framework's
+The display comes from Virtualization.framework's own VNC server (the
+private class _VZVNCServer, which `--vnc enabled` uses too), but no
+viewer talks to it. The run's front door (src/VNC/LoopbackFrontDoor.swift)
+is the one listener on 127.0.0.1:PORT: it does the RFB handshake and
+VNC authentication itself (DES through CommonCrypto), and only for a
+viewer that gave the password and sent its ClientInit does it connect
+to Apple's server, do that whole handshake itself with the server's own
+per-run password, through ServerInit, send a SetEncodings with
+DesktopSize, then relay: the server's bytes as they are, the viewer's
+message by message, each whole, DesktopSize added to every SetEncodings,
+any message it doesn't know ending that viewer. Apple's server traps
+(ending the process and the VM) on a viewer without DesktopSize and on
+a connection after one that left mid-handshake; neither reaches it now.
+
+Apple's server has no bind address and listens on every interface, so
+it starts inside its guards on a free port, with no VM attached until
+they hold: the private classes and methods are looked up first; a
+library loaded at launch (mcomp/vnc-loopback-guard.c, built by build.sh
+as libmcomp-vnc-loopback.dylib) interposes Network.framework's
 nw_parameters_set_local_endpoint, nw_listener_create and
 nw_listener_create_with_port and, while armed around the server's start,
-makes any local address but a loopback one 127.0.0.1 with the same
-port (checked to take effect before it's armed); then this process's
-listeners on the port are read back (libproc) and must all be 127.0.0.1
-or ::1. Any failure stops the server and the run. A binary without the
+makes any local address but a loopback one 127.0.0.1 (checked to take
+effect before it's armed); it also wraps that listener's new-connection
+handler, so only a connection from a 127.0.0.1 source port the front
+door listed reaches the server, and any other is cancelled before the
+server sees it (checked: the wrapper is in place, and a connection
+nobody listed is closed with nothing sent). Then this process's
+listeners are read back (libproc): every one must be on 127.0.0.1 or
+::1, the front door's and the server's among them, and no other one may
+have appeared since the start began. Any failure stops
+everything and the run before the VM starts. A binary without the
 library refuses loopback.
 
 `lume serve` and its MCP tool refuse "loopback" (its password comes from
-a file). A hidden `vnc-loopback-check` runs the server inside its guards
-with no VM, for build checks. Lume's `enabled` and `disabled` don't change.
+a file). A hidden `vnc-loopback-check` starts the live view as a run
+does, with no VM, and takes a viewer through the front door to the
+server's ServerInit, for build checks. Lume's `enabled` and `disabled`
+don't change.
 ---
- libs/lume/mcomp/vnc-loopback-guard.c          | 145 ++++++++++
+ libs/lume/mcomp/vnc-loopback-guard.c          | 269 ++++++++++
  libs/lume/src/Commands/Run.swift              |  24 +-
- libs/lume/src/Commands/VNCLoopbackCheck.swift | 108 +++++++
+ libs/lume/src/Commands/VNCLoopbackCheck.swift | 173 +++++++
  libs/lume/src/LumeController.swift            |  10 +-
  libs/lume/src/Server/MCPServer.swift          |   4 +-
  libs/lume/src/Server/Requests.swift           |   4 +-
  libs/lume/src/Utils/CommandRegistry.swift     |   1 +
- libs/lume/src/VM/VM.swift                     |  46 ++-
- libs/lume/src/VM/VNCPolicy.swift              |  41 ++-
- libs/lume/src/VNC/LoopbackVNCServer.swift     | 268 ++++++++++++++++++
- libs/lume/tests/LoopbackVNCTests.swift        | 217 ++++++++++++++
+ libs/lume/src/VM/VM.swift                     |  46 +-
+ libs/lume/src/VM/VNCPolicy.swift              |  41 +-
+ libs/lume/src/VNC/LoopbackFrontDoor.swift     | 469 ++++++++++++++++++
+ libs/lume/src/VNC/LoopbackVNCServer.swift     | 394 +++++++++++++++
+ libs/lume/tests/LoopbackFrontDoorTests.swift  | 439 ++++++++++++++++
+ libs/lume/tests/LoopbackVNCTests.swift        | 228 +++++++++
  libs/lume/tests/Mocks/MockVM.swift            |   5 +-
- 12 files changed, 855 insertions(+), 18 deletions(-)
+ 14 files changed, 2089 insertions(+), 18 deletions(-)
  create mode 100644 libs/lume/mcomp/vnc-loopback-guard.c
  create mode 100644 libs/lume/src/Commands/VNCLoopbackCheck.swift
+ create mode 100644 libs/lume/src/VNC/LoopbackFrontDoor.swift
  create mode 100644 libs/lume/src/VNC/LoopbackVNCServer.swift
+ create mode 100644 libs/lume/tests/LoopbackFrontDoorTests.swift
  create mode 100644 libs/lume/tests/LoopbackVNCTests.swift
 
 diff --git a/libs/lume/mcomp/vnc-loopback-guard.c b/libs/lume/mcomp/vnc-loopback-guard.c
 new file mode 100644
-index 0000000..443fb00
+index 0000000..25134be
 --- /dev/null
 +++ b/libs/lume/mcomp/vnc-loopback-guard.c
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,269 @@
 +// mcomp-vm's loopback guard for `run --vnc loopback` (src/VNC/LoopbackVNCServer.swift).
 +//
 +// Virtualization.framework's VNC server (_VZVNCServer, a private class) has no bind address: it asks Network.framework
 +// for a listener on 0.0.0.0, every interface. This library, loaded at launch beside the binary (build.sh links it as
-+// a needed library), interposes Network.framework's calls that set where a listener listens. While the Swift side has
-+// armed it, around that one server's start:
++// a needed library), interposes Network.framework's calls that set where a listener listens, and the one that gives a
++// listener its handler for new connections. While the Swift side has armed it, around that one server's start:
 +//   - nw_parameters_set_local_endpoint: a wildcard local endpoint (0.0.0.0 or ::) becomes 127.0.0.1, same port;
 +//   - nw_listener_create: parameters whose local endpoint isn't a loopback address (none, a wildcard, another address)
 +//     are given 127.0.0.1 with the port they named, before the listener is made;
 +//   - nw_listener_create_with_port: the parameters are given 127.0.0.1 with that port, and the listener is made from
 +//     them alone.
-+// Every call while it's disarmed, and every other call, goes through unchanged.
++// Every listener made while it's armed is a guarded one, and its new-connection handler (nw_listener_set_new_connection_
++// handler, whenever it's set) is wrapped: a connection reaches the server's own handler only when it comes from
++// 127.0.0.1 and from a source port the front door listed for it (mcomp_vnc_front_door_allow, each used once, gone after
++// 10 s). Any other connection is cancelled there, before the server's code sees it: no other program on this Mac can
++// talk to the server, and nothing the front door didn't start can leave it a half-finished handshake.
++// Every call while it's disarmed, and every other listener, goes through unchanged.
 +//
 +// This is not the only guard: LoopbackVNCServer reads this process's listeners back before the VM is attached, and
-+// stops the server and the run unless every listener on the port is on 127.0.0.1 or ::1 (a bind this library can't
-+// see, such as a plain socket, would be caught there).
++// stops the server and the run unless every listener it holds is on 127.0.0.1 or ::1 (a bind this library can't see,
++// such as a plain socket, would be caught there), and it checks that a connection the front door didn't list is turned
++// away.
 +//
 +// dyld honours interposing only in images loaded at launch (not dlopen, not the main executable itself), and the
 +// interposer's own calls below reach the original functions. The Swift side finds these functions with dlsym (a binary
 +// without this library refuses `--vnc loopback`) and checks that the interposing works before it arms it.
++#include <Block.h>
 +#include <Network/Network.h>
 +#include <netinet/in.h>
++#include <os/lock.h>
 +#include <stdatomic.h>
 +#include <stdio.h>
 +#include <string.h>
++#include <time.h>
 +
 +static atomic_int armed = 0;
 +static atomic_long rewrites = 0;
 +
 +#define MCOMP_EXPORT __attribute__((visibility("default"))) __attribute__((used))
 +
-+MCOMP_EXPORT int mcomp_vnc_loopback_guard_version(void) { return 2; }
++MCOMP_EXPORT int mcomp_vnc_loopback_guard_version(void) { return 3; }
 +MCOMP_EXPORT void mcomp_vnc_loopback_guard_arm(int on) { atomic_store(&armed, on ? 1 : 0); }
 +MCOMP_EXPORT long mcomp_vnc_loopback_guard_rewrites(void) { return atomic_load(&rewrites); }
++
++// --- The front door's list: the guarded listeners, and the source ports allowed through them -----------------------
++#define GUARDED_MAX 8
++#define ALLOWED_MAX 32
++#define ALLOWED_SECONDS 10
++static os_unfair_lock list_lock = OS_UNFAIR_LOCK_INIT;
++static const void *guarded[GUARDED_MAX];  // listeners made while armed (compared by address only, never used)
++static int guarded_count = 0;
++static struct { uint16_t port; time_t until; } allowed[ALLOWED_MAX];
++static atomic_long filters = 0;      // new-connection handlers wrapped
++static atomic_long turned_away = 0;  // connections cancelled before the server saw them
++static atomic_long let_through = 0;  // connections the front door listed, handed to the server
++
++MCOMP_EXPORT long mcomp_vnc_front_door_filters(void) { return atomic_load(&filters); }
++MCOMP_EXPORT long mcomp_vnc_front_door_turned_away(void) { return atomic_load(&turned_away); }
++MCOMP_EXPORT long mcomp_vnc_front_door_let_through(void) { return atomic_load(&let_through); }
++
++// Lists source port PORT (127.0.0.1) for one connection to a guarded listener, for 10 s: 0, or -1 when the list is full.
++MCOMP_EXPORT int mcomp_vnc_front_door_allow(int port) {
++    if (port <= 0 || port > 65535) return -1;
++    time_t now = time(NULL);
++    int done = -1;
++    os_unfair_lock_lock(&list_lock);
++    for (int i = 0; i < ALLOWED_MAX && done != 0; i++) {
++        if (allowed[i].port == 0 || allowed[i].until < now) {
++            allowed[i].port = (uint16_t)port;
++            allowed[i].until = now + ALLOWED_SECONDS;
++            done = 0;
++        }
++    }
++    os_unfair_lock_unlock(&list_lock);
++    return done;
++}
++
++// Takes PORT off the list (a connection that didn't happen).
++MCOMP_EXPORT void mcomp_vnc_front_door_revoke(int port) {
++    os_unfair_lock_lock(&list_lock);
++    for (int i = 0; i < ALLOWED_MAX; i++)
++        if (allowed[i].port == port) allowed[i].port = 0;
++    os_unfair_lock_unlock(&list_lock);
++}
++
++// 1, taking it off the list, when PORT is listed and not expired; else 0.
++static int take_allowed(uint16_t port) {
++    time_t now = time(NULL);
++    int found = 0;
++    os_unfair_lock_lock(&list_lock);
++    for (int i = 0; i < ALLOWED_MAX; i++) {
++        if (allowed[i].port != 0 && allowed[i].port == port) {
++            found = allowed[i].until >= now;
++            allowed[i].port = 0;
++            break;
++        }
++    }
++    os_unfair_lock_unlock(&list_lock);
++    return found;
++}
++
++static void remember_guarded(const void *listener) {
++    if (listener == NULL) return;
++    os_unfair_lock_lock(&list_lock);
++    if (guarded_count < GUARDED_MAX) guarded[guarded_count++] = listener;
++    os_unfair_lock_unlock(&list_lock);
++}
++
++static int is_guarded(const void *listener) {
++    int found = 0;
++    os_unfair_lock_lock(&list_lock);
++    for (int i = 0; i < guarded_count; i++)
++        if (guarded[i] == listener) found = 1;
++    os_unfair_lock_unlock(&list_lock);
++    return found;
++}
 +
 +static nw_endpoint_t loopback_port(uint16_t port) {
 +    struct sockaddr_in lo;
@@ -171,19 +278,60 @@ index 0000000..443fb00
 +}
 +
 +static nw_listener_t guarded_listener_create(nw_parameters_t parameters) {
-+    if (parameters != NULL && atomic_load(&armed)) make_loopback(parameters, 0);
++    if (parameters != NULL && atomic_load(&armed)) {
++        make_loopback(parameters, 0);
++        nw_listener_t listener = nw_listener_create(parameters);
++        remember_guarded(listener);
++        return listener;
++    }
 +    return nw_listener_create(parameters);
 +}
 +
 +static nw_listener_t guarded_listener_create_with_port(const char *port, nw_parameters_t parameters) {
 +    if (parameters != NULL && port != NULL && atomic_load(&armed)) {
 +        unsigned long p = 0;
-+        if (sscanf(port, "%lu", &p) == 1 && p > 0 && p < 65536) {
++        if (sscanf(port, "%lu", &p) == 1 && p < 65536) {
 +            make_loopback(parameters, (uint16_t)p);
-+            return nw_listener_create(parameters);
++            nw_listener_t listener = nw_listener_create(parameters);
++            remember_guarded(listener);
++            return listener;
 +        }
 +    }
 +    return nw_listener_create_with_port(port, parameters);
++}
++
++// 1 when a connection's remote endpoint is 127.0.0.1 and its port is listed (taken off the list); else 0.
++static int listed(nw_connection_t connection) {
++    nw_endpoint_t remote = nw_connection_copy_endpoint(connection);
++    int ok = 0;
++    if (remote != NULL && nw_endpoint_get_type(remote) == nw_endpoint_type_address) {
++        const struct sockaddr *sa = nw_endpoint_get_address(remote);
++        if (sa != NULL && sa->sa_family == AF_INET && sa->sa_len >= sizeof(struct sockaddr_in)) {
++            struct sockaddr_in in;
++            memcpy(&in, sa, sizeof in);
++            ok = in.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && take_allowed(ntohs(in.sin_port));
++        }
++    }
++    if (remote != NULL) nw_release(remote);
++    return ok;
++}
++
++static void guarded_set_new_connection_handler(nw_listener_t listener, nw_listener_new_connection_handler_t handler) {
++    if (handler == NULL || !is_guarded((const void *)listener)) {
++        nw_listener_set_new_connection_handler(listener, handler);
++        return;
++    }
++    nw_listener_new_connection_handler_t server = Block_copy(handler);  // kept for the listener's life
++    atomic_fetch_add(&filters, 1);
++    nw_listener_set_new_connection_handler(listener, ^(nw_connection_t connection) {
++        if (listed(connection)) {
++            atomic_fetch_add(&let_through, 1);
++            server(connection);
++        } else {
++            atomic_fetch_add(&turned_away, 1);
++            nw_connection_cancel(connection);  // never started: the server never sees it
++        }
++    });
 +}
 +
 +__attribute__((used)) static const struct {
@@ -193,6 +341,7 @@ index 0000000..443fb00
 +    {(const void *)(unsigned long)&guarded_set_local_endpoint, (const void *)(unsigned long)&nw_parameters_set_local_endpoint},
 +    {(const void *)(unsigned long)&guarded_listener_create, (const void *)(unsigned long)&nw_listener_create},
 +    {(const void *)(unsigned long)&guarded_listener_create_with_port, (const void *)(unsigned long)&nw_listener_create_with_port},
++    {(const void *)(unsigned long)&guarded_set_new_connection_handler, (const void *)(unsigned long)&nw_listener_set_new_connection_handler},
 +};
 diff --git a/libs/lume/src/Commands/Run.swift b/libs/lume/src/Commands/Run.swift
 index ff6534f..c450467 100644
@@ -259,20 +408,20 @@ index ff6534f..c450467 100644
  }
 diff --git a/libs/lume/src/Commands/VNCLoopbackCheck.swift b/libs/lume/src/Commands/VNCLoopbackCheck.swift
 new file mode 100644
-index 0000000..256e7d9
+index 0000000..35dd9d4
 --- /dev/null
 +++ b/libs/lume/src/Commands/VNCLoopbackCheck.swift
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,173 @@
 +import ArgumentParser
 +import Darwin
 +import Foundation
 +
-+/// A check of `run --vnc loopback` on this Mac, with no VM: Virtualization's VNC server started inside the loopback
-+/// guards (LoopbackVNCServer) on a free port of 127.0.0.1 with a throwaway password, a viewer's connection there
-+/// greeted by it, the same port on each of this Mac's other IPv4 addresses not reached (refused, or dropped by a
-+/// firewall: 1.5 s), then stopped. `build.sh --test`
-+/// runs it against the built binary: the guard library loaded at launch, and the private class still serving.
-+/// Not listed in help.
++/// A check of `run --vnc loopback` on this Mac, with no VM: the live view started as a run starts it
++/// (LoopbackVNCServer: Apple's server inside its guards, checked, behind its front door) on a free port of 127.0.0.1
++/// with a throwaway password; then a viewer through the front door, all the way to Apple's server's ServerInit; a wrong
++/// password turned away by the front door; the two ports on each of this Mac's other IPv4 addresses not reached
++/// (refused, or dropped by a firewall: 1.5 s); then stopped. `build.sh --test` runs it against the built binary: the
++/// guard library loaded at launch, and the private class still serving. Not listed in help.
 +struct VNCLoopbackCheck: AsyncParsableCommand {
 +    static let configuration = CommandConfiguration(
 +        commandName: "vnc-loopback-check",
@@ -288,18 +437,83 @@ index 0000000..256e7d9
 +        let password = String((0..<12).map { _ in "abcdefghijkmnopqrstuvwxyz23456789".randomElement()! })
 +        let server = try await LoopbackVNCServer.start(port: port, password: password)
 +        defer { server.stop() }
-+        // Off the main actor: the server's own work runs on the main queue.
-+        let banner = await Task.detached { Self.greeting(host: "127.0.0.1", port: port) }.value
-+        guard let banner, banner.hasPrefix("RFB 003.") else {
-+            throw ValidationError("127.0.0.1:\(port) didn't answer as a VNC server")
++        let serverPort = server.serverPort
++        // Off the main actor: Apple's server's own work, and the guard's, run on the main queue.
++        let viewer = await Task.detached { Self.viewer(port: port, password: password) }.value
++        guard case .ok(let version, let width, let height) = viewer else {
++            throw ValidationError("a viewer with the password didn't get through the front door: \(viewer)")
++        }
++        let wrong = await Task.detached { Self.viewer(port: port, password: "not-" + password) }.value
++        guard wrong == .refused else {
++            throw ValidationError("a viewer with a wrong password wasn't turned away: \(wrong)")
 +        }
 +        let others = Self.otherIPv4Addresses()
-+        let reached = await Task.detached { others.filter { Self.greeting(host: $0, port: port) != nil } }.value
++        let reached = await Task.detached {
++            others.flatMap { host in [port, serverPort].filter { Self.greeting(host: host, port: $0) != nil }.map { "\(host):\($0)" } }
++        }.value
 +        guard reached.isEmpty else {
-+            throw ValidationError("the live view answered on \(reached.joined(separator: ", ")):\(port), not only 127.0.0.1")
++            throw ValidationError("the live view answered on \(reached.joined(separator: ", ")), not only 127.0.0.1")
 +        }
 +        print("ok: the loopback live view listened on 127.0.0.1:\(port) only "
-+            + "(\(banner.trimmingCharacters(in: .whitespacesAndNewlines)); \(others.count) other address(es) not reached)")
++            + "(\(version), through its front door to the VNC server's \(width)x\(height) ServerInit; a wrong password turned away; "
++            + "\(others.count) other address(es) not reached)")
++    }
++
++    enum Viewer: Equatable, CustomStringConvertible {
++        case ok(String, Int, Int)
++        case refused
++        case failed(String)
++
++        var description: String {
++            switch self {
++            case .ok(let v, let w, let h): return "ok (\(v), \(w)x\(h))"
++            case .refused: return "refused"
++            case .failed(let why): return why
++            }
++        }
++    }
++
++    /// A VNC viewer at 127.0.0.1:PORT with PASSWORD, through ServerInit: what it got.
++    nonisolated static func viewer(port: Int, password: String) -> Viewer {
++        let fd = socket(AF_INET, SOCK_STREAM, 0)
++        guard fd >= 0 else { return .failed("no socket") }
++        defer { close(fd) }
++        var on: Int32 = 1
++        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
++        var timeout = timeval(tv_sec: 15, tv_usec: 0)
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
++        var address = sockaddr_in()
++        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
++        address.sin_family = sa_family_t(AF_INET)
++        address.sin_port = in_port_t(UInt16(port).bigEndian)
++        address.sin_addr.s_addr = UInt32(0x7f00_0001).bigEndian
++        let connected = withUnsafePointer(to: &address) {
++            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
++            }
++        }
++        guard connected else { return .failed("not reached") }
++        do {
++            let version = try LoopbackFrontDoor.read(fd, 12)
++            guard version.starts(with: Array("RFB 003.".utf8)) else { return .failed("not a VNC server") }
++            try LoopbackFrontDoor.writeAll(fd, RFBWire.version38)
++            let count = Int(try LoopbackFrontDoor.read(fd, 1)[0])
++            guard count > 0, try LoopbackFrontDoor.read(fd, count).contains(RFBWire.vncAuthentication) else {
++                return .failed("no VNC authentication offered")
++            }
++            try LoopbackFrontDoor.writeAll(fd, [RFBWire.vncAuthentication])
++            let challenge = try LoopbackFrontDoor.read(fd, 16)
++            try LoopbackFrontDoor.writeAll(fd, RFBWire.vncResponse(password: password, challenge: challenge) ?? [])
++            guard RFBWire.u32(try LoopbackFrontDoor.read(fd, 4)[...]) == 0 else { return .refused }
++            try LoopbackFrontDoor.writeAll(fd, [1])
++            let head = try LoopbackFrontDoor.read(fd, 24)
++            _ = try LoopbackFrontDoor.read(fd, Int(RFBWire.u32(head[20...23])))
++            try LoopbackFrontDoor.writeAll(fd, RFBWire.setEncodings([RFBWire.raw]))
++            let text = String(decoding: version, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
++            return .ok(text, Int(head[0]) << 8 | Int(head[1]), Int(head[2]) << 8 | Int(head[3]))
++        } catch {
++            return .failed("\(error)")
++        }
 +    }
 +
 +    static func freeLoopbackPort() throws -> Int {
@@ -590,12 +804,487 @@ index 1b2ac2d..1d962ca 100644
    /// The option that conflicts with `disabled`, or nil when the combination is
    /// valid. Shared by the CLI, the controller, and the HTTP/MCP surfaces so all
    /// of them reject the same combinations.
+diff --git a/libs/lume/src/VNC/LoopbackFrontDoor.swift b/libs/lume/src/VNC/LoopbackFrontDoor.swift
+new file mode 100644
+index 0000000..7ddd27a
+--- /dev/null
++++ b/libs/lume/src/VNC/LoopbackFrontDoor.swift
+@@ -0,0 +1,469 @@
++import CommonCrypto
++import Darwin
++import Foundation
++
++/// The RFB (VNC) the front door speaks: with viewers RFB 3.3, 3.7 and 3.8 (VNC authentication only), with Apple's
++/// server 3.8. Pure functions, tested on their own.
++enum RFBWire {
++    static let version38: [UInt8] = Array("RFB 003.008\n".utf8)
++    static let vncAuthentication: UInt8 = 2
++    static let raw: Int32 = 0
++    /// The DesktopSize pseudo-encoding. Apple's server traps (ending the process, and the VM with it) on a viewer whose
++    /// encodings leave it out, so every SetEncodings that reaches it has it.
++    static let desktopSize: Int32 = -223
++    static let maxEncodings = 1024
++    static let maxCutText = 1 << 20
++    static let maxNameLength = 1 << 16
++
++    /// The minor version a viewer replied with ("RFB 003.00x\n"): 8 for 3.8 and later (Apple's viewers say 003.889 to
++    /// Apple's own servers only), 7, or 3 for 3.3 to 3.6 (RFB: an unknown 3.x below 3.7 is 3.3); nil for anything else.
++    static func minorVersion(_ reply: [UInt8]) -> Int? {
++        guard reply.count == 12, reply.starts(with: Array("RFB 003.".utf8)), reply[11] == 0x0a,
++            reply[8...10].allSatisfy({ (0x30...0x39).contains($0) }),
++            let minor = Int(String(decoding: reply[8...10], as: UTF8.self))
++        else { return nil }
++        switch minor {
++        case 8...: return 8
++        case 7: return 7
++        case 3...6: return 3
++        default: return nil
++        }
++    }
++
++    /// VNC authentication's response to a 16-byte CHALLENGE: each half DES-encrypted (ECB) under the password's first 8
++    /// bytes, zero-padded, each byte's bits reversed (RFB 3.8, 7.2.2). nil when the challenge isn't 16 bytes.
++    static func vncResponse(password: String, challenge: [UInt8]) -> [UInt8]? {
++        guard challenge.count == 16 else { return nil }
++        var key = Array(password.utf8.prefix(8))
++        key += [UInt8](repeating: 0, count: 8 - key.count)
++        key = key.map { byte in (0..<8).reduce(UInt8(0)) { $0 | (((byte >> $1) & 1) << (7 - $1)) } }
++        var out = [UInt8](repeating: 0, count: 16 + kCCBlockSizeDES)
++        var moved = 0
++        let status = CCCrypt(
++            CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmDES), CCOptions(kCCOptionECBMode),
++            key, kCCKeySizeDES, nil, challenge, 16, &out, out.count, &moved)
++        guard status == kCCSuccess, moved == 16 else { return nil }
++        return Array(out.prefix(16))
++    }
++
++    /// A SetEncodings message for ENCODINGS, with DesktopSize added when it's missing.
++    static func setEncodings(_ encodings: [Int32]) -> [UInt8] {
++        let list = encodings.contains(desktopSize) ? encodings : encodings + [desktopSize]
++        var out: [UInt8] = [2, 0, UInt8(list.count >> 8), UInt8(list.count & 0xff)]
++        for e in list { out += be32(UInt32(bitPattern: e)) }
++        return out
++    }
++
++    static func be32(_ v: UInt32) -> [UInt8] { [UInt8(v >> 24), UInt8(v >> 16 & 0xff), UInt8(v >> 8 & 0xff), UInt8(v & 0xff)] }
++
++    static func u32(_ b: ArraySlice<UInt8>) -> UInt32 {
++        b.reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
++    }
++
++    /// One message from a viewer after its handshake: forwarded whole (a SetEncodings without DesktopSize with it
++    /// added), or the reason the viewer is cut off. Only the messages RFB 3.8 and its common extensions define, each
++    /// read whole by its own length, reach Apple's server; anything else ends the viewer's connection (never the VM).
++    enum ClientMessage: Equatable {
++        case forward([UInt8])
++        case refuse(String)
++    }
++
++    /// Reads the next message with READ (exactly N bytes, or a throw when the viewer has gone).
++    static func nextClientMessage(_ read: (Int) throws -> [UInt8]) throws -> ClientMessage {
++        let type = try read(1)[0]
++        switch type {
++        case 0: return .forward([type] + (try read(19)))  // SetPixelFormat
++        case 2:  // SetEncodings
++            let head = try read(3)
++            let count = Int(head[1]) << 8 | Int(head[2])
++            guard count <= maxEncodings else { return .refuse("a SetEncodings with \(count) encodings") }
++            let body = count > 0 ? try read(4 * count) : []
++            let list = stride(from: 0, to: body.count, by: 4).map { Int32(bitPattern: u32(body[$0..<($0 + 4)])) }
++            return .forward(setEncodings(list))
++        case 3: return .forward([type] + (try read(9)))  // FramebufferUpdateRequest
++        case 4: return .forward([type] + (try read(7)))  // KeyEvent
++        case 5: return .forward([type] + (try read(5)))  // PointerEvent
++        case 6:  // ClientCutText (a negative length: the extended clipboard's)
++            let head = try read(7)
++            let length = Int32(bitPattern: u32(head[3...6]))
++            guard length != .min, Int(length.magnitude) <= maxCutText else {
++                return .refuse("a clipboard text of \(length.magnitude) bytes")
++            }
++            return .forward([type] + head + (try read(Int(length.magnitude))))
++        case 150: return .forward([type] + (try read(9)))  // EnableContinuousUpdates
++        case 248:  // ClientFence
++            let head = try read(8)
++            guard head[7] <= 64 else { return .refuse("a fence of \(head[7]) bytes") }
++            return .forward([type] + head + (try read(Int(head[7]))))
++        case 251:  // SetDesktopSize
++            let head = try read(7)
++            return .forward([type] + head + (try read(16 * Int(head[5]))))
++        default:
++            return .refuse("a message of type \(type), which the front door doesn't pass on")
++        }
++    }
++}
++
++/// The loopback live view's front door: the one listener on 127.0.0.1:PORT, in this process, in front of Apple's VNC
++/// server (LoopbackVNCServer).
++///
++/// It does the RFB handshake and VNC authentication with each viewer itself (DES through CommonCrypto). Only a viewer
++/// that gave the live view's password and sent its ClientInit gets a connection to Apple's server, which the front door
++/// opens from a source port the loopback guard lets through (`allow`), and on which it does the whole handshake itself
++/// with the server's own password (made per run; it never leaves this process), through ServerInit, then sends a
++/// SetEncodings with DesktopSize before anything of the viewer's. From then on it relays: the server's bytes as they
++/// are, the viewer's message by message (`RFBWire.nextClientMessage`), each whole, with DesktopSize added to every
++/// SetEncodings.
++///
++/// So Apple's server never sees a viewer that didn't authenticate, a handshake left halfway (a viewer that goes during
++/// it leaves the front door to finish it), an encodings list without DesktopSize, or part of a message: the cases in
++/// which it was seen to trap. A viewer that goes, at any point, ends only its own connections.
++final class LoopbackFrontDoor: @unchecked Sendable {
++    /// Apple's server, behind the front door.
++    struct Upstream: Sendable {
++        let port: Int
++        let password: String
++        /// Lists a source port (127.0.0.1) for one connection with the loopback guard: true when listed.
++        let allow: @Sendable (Int) -> Bool
++        let revoke: @Sendable (Int) -> Void
++    }
++
++    enum Failure: Error, Equatable {
++        case closed, timedOut, notRFB, wrongPassword, upstream(String), refused(String)
++    }
++
++    let port: Int
++    private let password: String
++    private let upstream: Upstream
++    private let maxViewers: Int
++    private let handshakeSeconds: Int
++    private let lock = NSLock()
++    private var listener: Int32
++    private var open: Swift.Set<Int32> = []
++    private var viewers = 0
++    private var stopping = false
++    private let acceptDone = DispatchSemaphore(value: 0)
++    private var upstreamOpened = 0
++    private var upstreamHandshakes = 0
++
++    /// For the checks: connections to Apple's server opened, and whole handshakes done on them.
++    var upstreamCounts: (opened: Int, handshakes: Int) { lock.withLock { (upstreamOpened, upstreamHandshakes) } }
++
++    private init(listener: Int32, port: Int, password: String, upstream: Upstream, maxViewers: Int, handshakeSeconds: Int) {
++        self.listener = listener
++        self.port = port
++        self.password = password
++        self.upstream = upstream
++        self.maxViewers = maxViewers
++        self.handshakeSeconds = handshakeSeconds
++    }
++
++    /// Listens on 127.0.0.1:PORT (0: a free port, for tests) and serves until `stop()`.
++    static func start(
++        port: Int, password: String, upstream: Upstream, maxViewers: Int = 8, handshakeSeconds: Int = 10
++    ) throws -> LoopbackFrontDoor {
++        let fd = socket(AF_INET, SOCK_STREAM, 0)
++        guard fd >= 0 else { throw Failure.refused("no socket") }
++        Self.socketOptions(fd)
++        var on: Int32 = 1
++        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
++        var address = Self.loopback(port: port)
++        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
++        let ok = withUnsafeMutablePointer(to: &address) {
++            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                bind(fd, $0, length) == 0 && listen(fd, 16) == 0 && getsockname(fd, $0, &length) == 0
++            }
++        }
++        guard ok else {
++            Darwin.close(fd)
++            throw Failure.refused("127.0.0.1:\(port) is taken")
++        }
++        let door = LoopbackFrontDoor(
++            listener: fd, port: Int(UInt16(bigEndian: address.sin_port)), password: password, upstream: upstream,
++            maxViewers: maxViewers, handshakeSeconds: handshakeSeconds)
++        Thread.detachNewThread { door.acceptLoop() }
++        return door
++    }
++
++    /// Stops listening (the port is free when this returns) and ends every connection, the viewers' and the upstream
++    /// ones alike.
++    func stop() {
++        let fds: [Int32] = lock.withLock {
++            guard !stopping else { return [] }
++            stopping = true
++            return Array(open)
++        }
++        for fd in fds { shutdown(fd, SHUT_RDWR) }
++        acceptDone.wait()
++        acceptDone.signal()  // a second stop() returns too
++    }
++
++    // MARK: Accepting
++
++    private func acceptLoop() {
++        defer {
++            Darwin.close(listener)
++            acceptDone.signal()
++        }
++        while !lock.withLock({ stopping }) {
++            var waiting = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
++            guard poll(&waiting, 1, 200) == 1 else { continue }
++            let fd = accept(listener, nil, nil)
++            guard fd >= 0 else { continue }
++            Self.socketOptions(fd)
++            let admitted: Bool = lock.withLock {
++                guard !stopping, viewers < maxViewers else { return false }
++                viewers += 1
++                open.insert(fd)
++                return true
++            }
++            guard admitted else {
++                Darwin.close(fd)  // never past the front door: Apple's server doesn't see it
++                continue
++            }
++            Thread.detachNewThread { [self] in
++                serve(fd)
++                lock.withLock { viewers -= 1 }
++            }
++        }
++    }
++
++    // MARK: One viewer
++
++    private func serve(_ client: Int32) {
++        defer { closeTracked(client) }
++        Self.setTimeout(client, seconds: handshakeSeconds)
++        do {
++            try greetViewer(client)
++        } catch let failure as Failure {
++            if failure == .wrongPassword { Logger.info("Live view: a viewer gave a wrong password; it was turned away") }
++            return
++        } catch { return }
++        // Authenticated, its ClientInit read: now, and only now, Apple's server.
++        let up: Int32
++        let serverInit: [UInt8]
++        do {
++            (up, serverInit) = try openUpstream()
++        } catch {
++            Logger.warning("Live view: Apple's VNC server didn't take the front door's connection", metadata: ["why": "\(error)"])
++            return
++        }
++        defer { closeTracked(up) }
++        // A viewer that went meanwhile ends here, after a whole handshake upstream.
++        guard (try? Self.writeAll(client, serverInit)) != nil else { return }
++        Self.setTimeout(client, seconds: 0)
++        Self.setTimeout(up, seconds: 0)
++        relay(client: client, up: up)
++    }
++
++    /// The viewer's side of the handshake: version, VNC authentication, ClientInit. Throws when the viewer goes, isn't
++    /// a VNC viewer or gives a wrong password (told so, after a second, then closed).
++    private func greetViewer(_ c: Int32) throws {
++        try Self.writeAll(c, RFBWire.version38)
++        guard let minor = RFBWire.minorVersion(try Self.read(c, 12)) else { throw Failure.notRFB }
++        if minor >= 7 {
++            try Self.writeAll(c, [1, RFBWire.vncAuthentication])
++            guard try Self.read(c, 1)[0] == RFBWire.vncAuthentication else {
++                if minor == 8 { try? Self.writeAll(c, Self.failure("only VNC authentication")) }
++                throw Failure.notRFB
++            }
++        } else {
++            try Self.writeAll(c, RFBWire.be32(UInt32(RFBWire.vncAuthentication)))
++        }
++        var challenge = [UInt8](repeating: 0, count: 16)
++        arc4random_buf(&challenge, 16)
++        try Self.writeAll(c, challenge)
++        let response = try Self.read(c, 16)
++        guard let expected = RFBWire.vncResponse(password: password, challenge: challenge),
++            zip(expected, response).reduce(UInt8(0), { $0 | ($1.0 ^ $1.1) }) == 0
++        else {
++            try? Self.writeAll(c, minor == 8 ? Self.failure("authentication failed") : RFBWire.be32(1))
++            Thread.sleep(forTimeInterval: 1)
++            throw Failure.wrongPassword
++        }
++        try Self.writeAll(c, RFBWire.be32(0))
++        _ = try Self.read(c, 1)  // ClientInit (Apple's server is always asked for a shared session)
++    }
++
++    private static func failure(_ reason: String) -> [UInt8] {
++        RFBWire.be32(1) + RFBWire.be32(UInt32(reason.utf8.count)) + Array(reason.utf8)
++    }
++
++    /// A connection to Apple's server from a listed source port, and the whole handshake on it, through ServerInit and
++    /// a SetEncodings with DesktopSize; the ServerInit's bytes, for the viewer.
++    private func openUpstream() throws -> (Int32, [UInt8]) {
++        let fd = socket(AF_INET, SOCK_STREAM, 0)
++        guard fd >= 0 else { throw Failure.upstream("no socket") }
++        let tracked: Bool = lock.withLock {
++            guard !stopping else { return false }
++            open.insert(fd)
++            return true
++        }
++        guard tracked else {
++            Darwin.close(fd)
++            throw Failure.closed
++        }
++        do {
++            Self.socketOptions(fd)
++            var source = Self.loopback(port: 0)
++            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
++            let bound = withUnsafeMutablePointer(to: &source) {
++                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                    bind(fd, $0, length) == 0 && getsockname(fd, $0, &length) == 0
++                }
++            }
++            guard bound else { throw Failure.upstream("no source port") }
++            let sourcePort = Int(UInt16(bigEndian: source.sin_port))
++            guard upstream.allow(sourcePort) else { throw Failure.upstream("the guard's list is full") }
++            var server = Self.loopback(port: upstream.port)
++            let connected = withUnsafePointer(to: &server) {
++                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
++                }
++            }
++            guard connected else {
++                upstream.revoke(sourcePort)
++                throw Failure.upstream("connect: \(String(cString: strerror(errno)))")
++            }
++            lock.withLock { upstreamOpened += 1 }
++            Self.setTimeout(fd, seconds: handshakeSeconds)
++            guard try Self.read(fd, 12).starts(with: Array("RFB 003.".utf8)) else { throw Failure.upstream("not RFB") }
++            try Self.writeAll(fd, RFBWire.version38)
++            let count = Int(try Self.read(fd, 1)[0])
++            guard count > 0 else { throw Failure.upstream("it refused the connection") }
++            guard try Self.read(fd, count).contains(RFBWire.vncAuthentication) else {
++                throw Failure.upstream("no VNC authentication")
++            }
++            try Self.writeAll(fd, [RFBWire.vncAuthentication])
++            guard let response = RFBWire.vncResponse(password: upstream.password, challenge: try Self.read(fd, 16)) else {
++                throw Failure.upstream("no response")
++            }
++            try Self.writeAll(fd, response)
++            guard RFBWire.u32(try Self.read(fd, 4)[...]) == 0 else { throw Failure.upstream("its password was refused") }
++            try Self.writeAll(fd, [1])  // ClientInit: shared
++            let head = try Self.read(fd, 24)
++            let nameLength = Int(RFBWire.u32(head[20...23]))
++            guard nameLength <= RFBWire.maxNameLength else { throw Failure.upstream("a name of \(nameLength) bytes") }
++            let serverInit = head + (try Self.read(fd, nameLength))
++            try Self.writeAll(fd, RFBWire.setEncodings([RFBWire.raw]))
++            lock.withLock { upstreamHandshakes += 1 }
++            return (fd, serverInit)
++        } catch {
++            closeTracked(fd)
++            throw error
++        }
++    }
++
++    /// Apple's server's bytes to the viewer as they come; the viewer's to Apple's server message by message. Either
++    /// side ending (or a message the front door doesn't pass on) ends both, upstream only at a message's boundary.
++    private func relay(client: Int32, up: Int32) {
++        let down = DispatchSemaphore(value: 0)
++        Thread.detachNewThread {
++            var buffer = [UInt8](repeating: 0, count: 65536)
++            while true {
++                let n = Darwin.read(up, &buffer, buffer.count)
++                if n < 0, errno == EINTR { continue }
++                guard n > 0, (try? Self.writeAll(client, Array(buffer[0..<n]))) != nil else { break }
++            }
++            shutdown(client, SHUT_RDWR)
++            down.signal()
++        }
++        var reader = Self.Reader(fd: client)
++        while true {
++            guard let message = try? RFBWire.nextClientMessage({ try reader.read($0) }) else { break }
++            guard case .forward(let bytes) = message else {
++                if case .refuse(let why) = message { Logger.info("Live view: a viewer was cut off", metadata: ["why": why]) }
++                break
++            }
++            guard (try? Self.writeAll(up, bytes)) != nil else { break }
++        }
++        shutdown(up, SHUT_RDWR)
++        shutdown(client, SHUT_RDWR)
++        down.wait()
++    }
++
++    // MARK: Sockets
++
++    private func closeTracked(_ fd: Int32) {
++        lock.withLock { _ = open.remove(fd) }
++        Darwin.close(fd)
++    }
++
++    private static func loopback(port: Int) -> sockaddr_in {
++        var a = sockaddr_in()
++        a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
++        a.sin_family = sa_family_t(AF_INET)
++        a.sin_port = in_port_t(UInt16(port).bigEndian)
++        a.sin_addr.s_addr = UInt32(0x7f00_0001).bigEndian
++        return a
++    }
++
++    /// No SIGPIPE when the other side has gone (it would end the process, and the VM with it).
++    private static func socketOptions(_ fd: Int32) {
++        var on: Int32 = 1
++        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
++    }
++
++    private static func setTimeout(_ fd: Int32, seconds: Int) {
++        var t = timeval(tv_sec: seconds, tv_usec: 0)
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, socklen_t(MemoryLayout<timeval>.size))
++        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, socklen_t(MemoryLayout<timeval>.size))
++    }
++
++    static func read(_ fd: Int32, _ count: Int) throws -> [UInt8] {
++        var out = [UInt8](repeating: 0, count: count)
++        var got = 0
++        while got < count {
++            let n = out.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress! + got, count - got) }
++            if n > 0 {
++                got += n
++            } else if n == 0 {
++                throw Failure.closed
++            } else if errno == EINTR {
++                continue
++            } else {
++                throw errno == EAGAIN ? Failure.timedOut : Failure.closed
++            }
++        }
++        return out
++    }
++
++    static func writeAll(_ fd: Int32, _ bytes: [UInt8]) throws {
++        var sent = 0
++        while sent < bytes.count {
++            let n = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress! + sent, bytes.count - sent) }
++            if n > 0 {
++                sent += n
++            } else if n < 0, errno == EINTR {
++                continue
++            } else {
++                throw Failure.closed
++            }
++        }
++    }
++
++    /// Buffered reads of exact lengths from a viewer.
++    struct Reader {
++        let fd: Int32
++        private var buffer: [UInt8] = []
++        private var start = 0
++
++        init(fd: Int32) { self.fd = fd }
++
++        mutating func read(_ count: Int) throws -> [UInt8] {
++            while buffer.count - start < count {
++                if start > 0 {
++                    buffer.removeFirst(start)
++                    start = 0
++                }
++                var chunk = [UInt8](repeating: 0, count: 65536)
++                let n = Darwin.read(fd, &chunk, chunk.count)
++                if n < 0, errno == EINTR { continue }
++                guard n > 0 else { throw Failure.closed }
++                buffer += chunk[0..<n]
++            }
++            defer { start += count }
++            return Array(buffer[start..<(start + count)])
++        }
++    }
++}
 diff --git a/libs/lume/src/VNC/LoopbackVNCServer.swift b/libs/lume/src/VNC/LoopbackVNCServer.swift
 new file mode 100644
-index 0000000..dc01bf7
+index 0000000..cdebfee
 --- /dev/null
 +++ b/libs/lume/src/VNC/LoopbackVNCServer.swift
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,394 @@
 +import Darwin
 +import Dynamic
 +import Foundation
@@ -605,24 +1294,33 @@ index 0000000..dc01bf7
 +/// `run --vnc loopback`: a live view of the VM's display that listens on 127.0.0.1 only, with a password read from an
 +/// owner-only file.
 +///
-+/// It's Virtualization.framework's own VNC server, `_VZVNCServer`, which Lume's `--vnc enabled` uses too: a private
-+/// class (no public API serves a VM's display). It has no bind address and listens on every interface, so this run
-+/// starts it inside its guards, before the VM itself is started (it's given the VM's object, as Lume gives it, but
-+/// there's nothing to see until the run starts the VM), and goes on only once they hold:
++/// The display is served by Virtualization.framework's own VNC server, `_VZVNCServer`, which Lume's `--vnc enabled`
++/// uses too: a private class (no public API serves a VM's display). Viewers never reach it directly: the run's front
++/// door (LoopbackFrontDoor) is the one listener on 127.0.0.1:PORT, does the handshake and VNC authentication itself,
++/// and only then connects to Apple's server for that viewer. Apple's server has no bind address and listens on every
++/// interface, so this run starts it inside its guards, before the VM itself is started (it's given the VM's object, as
++/// Lume gives it, but there's nothing to see until the run starts the VM), and goes on only once they hold:
 +///
 +/// 1. the private classes and methods it calls are looked up first (`available()`);
 +/// 2. libmcomp-vnc-loopback.dylib (beside the binary, loaded at launch) interposes Network.framework's calls that set
 +///    where a listener listens; armed around the server's start only, it makes any local address but a loopback one
-+///    127.0.0.1, with the same port. It's checked to be in effect before it's armed (`guardWorks()`);
-+/// 3. this process's listeners are read back from the kernel (libproc): one or more on the port, and every one on
-+///    127.0.0.1 or ::1, or the server is stopped and the run fails before the VM starts.
++///    127.0.0.1, with the same port (here a free one the system picks). It's checked to be in effect before it's armed
++///    (`guardWorks()`);
++/// 3. the same library wraps that listener's handler for new connections: only a connection from 127.0.0.1 and a
++///    source port the front door listed for it reaches Apple's server; any other is cancelled before the server's code
++///    sees it. The run checks the wrapper is in place and that a connection it didn't list is turned away;
++/// 4. Apple's server gets a password of its own, made for this run, that never leaves this process;
++/// 5. this process's listeners are read back from the kernel (libproc): every one on 127.0.0.1 or ::1, the front
++///    door's port and the server's among them, and no other one new since the start began (one the guard might not
++///    filter), or everything is stopped and the run fails before the VM starts.
 +///
 +/// If Apple removes or changes the private class, the run refuses before anything is made. If it changes how the
-+/// server binds in a way the guard doesn't see, the listener check stops it before the VM starts (a listener on
-+/// another address would have existed for that moment, password-protected and showing nothing), and the run fails,
-+/// saying why. metacomputer runs `vnc-loopback-check` (the same, with no VM and a throwaway password) before every
-+/// start and runs the VM without a live view when it fails. Nothing about the live view is written anywhere: no
-+/// session URL, no password in a log, no file in the guest, no SSH to it (`--vnc enabled` does all of those).
++/// server binds or takes connections in a way the guard doesn't see, the checks stop it before the VM starts (a
++/// listener on another address would have existed for that moment, behind a password nobody has, showing nothing),
++/// and the run fails, saying why. metacomputer runs `vnc-loopback-check` (the same, with no VM and a throwaway
++/// password) before every start and runs the VM without a live view when it fails. Nothing about the live view is
++/// written anywhere: no session URL, no password in a log, no file in the guest, no SSH to it (`--vnc enabled` does
++/// all of those).
 +enum LoopbackVNCError: LocalizedError, Equatable {
 +    case noGuard
 +    case guardNotInEffect
@@ -631,6 +1329,9 @@ index 0000000..dc01bf7
 +    case notStarted(Int)
 +    case notLoopbackOnly(Int, String)
 +    case cantCheck(Int)
++    case serverNotStarted
++    case notFiltered(String)
++    case unexpectedListener(String)
 +    case noVirtualMachine
 +    case badPassword(String)
 +
@@ -645,11 +1346,17 @@ index 0000000..dc01bf7
 +        case .badPort(let port):
 +            return "'--vnc loopback' needs '--vnc-port' between 1024 and 65535 (got \(port))."
 +        case .notStarted(let port):
-+            return "The loopback live view didn't start on 127.0.0.1:\(port) (Virtualization's VNC server didn't listen there: is the port in use?). Nothing else listens."
++            return "The loopback live view didn't start on 127.0.0.1:\(port) (is the port in use?). Nothing else listens."
 +        case .notLoopbackOnly(let port, let seen):
-+            return "The loopback live view was stopped: Virtualization's VNC server listened on \(seen), not 127.0.0.1:\(port) only. The VM wasn't started."
++            return "The loopback live view (127.0.0.1:\(port)) was stopped: this run listened on \(seen), not on 127.0.0.1 only. The VM wasn't started."
 +        case .cantCheck(let port):
-+            return "The loopback live view was stopped: this process's listeners on port \(port) couldn't be read, so it couldn't be told that it listens on 127.0.0.1 only."
++            return "The loopback live view (127.0.0.1:\(port)) was stopped: this process's listeners couldn't be read, so it couldn't be told that it listens on 127.0.0.1 only."
++        case .serverNotStarted:
++            return "The loopback live view didn't start: Virtualization's VNC server didn't listen. Nothing else listens."
++        case .unexpectedListener(let seen):
++            return "The loopback live view was stopped: its start left a listener nobody expected (\(seen)), which its guard may not filter. The VM wasn't started."
++        case .notFiltered(let why):
++            return "The loopback live view was stopped: its guard didn't keep other connections from Virtualization's VNC server (\(why)). The VM wasn't started."
 +        case .noVirtualMachine:
 +            return "The loopback live view has no VM display to show."
 +        case .badPassword(let why):
@@ -659,20 +1366,39 @@ index 0000000..dc01bf7
 +}
 +
 +/// libmcomp-vnc-loopback.dylib's functions, found at run time (a binary built without it has none of them).
-+struct LoopbackGuard {
-+    let arm: @convention(c) (Int32) -> Void
-+    let rewrites: @convention(c) () -> Int
++struct LoopbackGuard: Sendable {
++    let arm: @Sendable @convention(c) (Int32) -> Void
++    let rewrites: @Sendable @convention(c) () -> Int
++    /// New-connection handlers wrapped (the guarded listeners'), connections turned away, connections let through.
++    let filters: @Sendable @convention(c) () -> Int
++    let turnedAway: @Sendable @convention(c) () -> Int
++    let letThrough: @Sendable @convention(c) () -> Int
++    /// Lists a 127.0.0.1 source port for one connection to a guarded listener (0: listed), or takes it off the list.
++    let allow: @Sendable @convention(c) (Int32) -> Int32
++    let revoke: @Sendable @convention(c) (Int32) -> Void
 +
 +    static func loaded() -> LoopbackGuard? {
 +        let all = UnsafeMutableRawPointer(bitPattern: -2)  // RTLD_DEFAULT
-+        guard let version = dlsym(all, "mcomp_vnc_loopback_guard_version"),
-+            let arm = dlsym(all, "mcomp_vnc_loopback_guard_arm"),
-+            let rewrites = dlsym(all, "mcomp_vnc_loopback_guard_rewrites"),
-+            unsafeBitCast(version, to: (@convention(c) () -> Int32).self)() == 2
++        func find(_ name: String) -> UnsafeMutableRawPointer? { dlsym(all, name) }
++        guard let version = find("mcomp_vnc_loopback_guard_version"),
++            unsafeBitCast(version, to: (@convention(c) () -> Int32).self)() == 3,
++            let arm = find("mcomp_vnc_loopback_guard_arm"),
++            let rewrites = find("mcomp_vnc_loopback_guard_rewrites"),
++            let filters = find("mcomp_vnc_front_door_filters"),
++            let turnedAway = find("mcomp_vnc_front_door_turned_away"),
++            let letThrough = find("mcomp_vnc_front_door_let_through"),
++            let allow = find("mcomp_vnc_front_door_allow"),
++            let revoke = find("mcomp_vnc_front_door_revoke")
 +        else { return nil }
++        typealias Count = @Sendable @convention(c) () -> Int
 +        return LoopbackGuard(
-+            arm: unsafeBitCast(arm, to: (@convention(c) (Int32) -> Void).self),
-+            rewrites: unsafeBitCast(rewrites, to: (@convention(c) () -> Int).self))
++            arm: unsafeBitCast(arm, to: (@Sendable @convention(c) (Int32) -> Void).self),
++            rewrites: unsafeBitCast(rewrites, to: Count.self),
++            filters: unsafeBitCast(filters, to: Count.self),
++            turnedAway: unsafeBitCast(turnedAway, to: Count.self),
++            letThrough: unsafeBitCast(letThrough, to: Count.self),
++            allow: unsafeBitCast(allow, to: (@Sendable @convention(c) (Int32) -> Int32).self),
++            revoke: unsafeBitCast(revoke, to: (@Sendable @convention(c) (Int32) -> Void).self))
 +    }
 +
 +    /// Whether the interposer takes effect in this process: armed, a wildcard local endpoint set on fresh parameters
@@ -695,7 +1421,7 @@ index 0000000..dc01bf7
 +
 +/// This process's TCP listeners, read from the kernel (libproc): what the loopback check looks at.
 +enum LoopbackListeners {
-+    struct Listener: Equatable, CustomStringConvertible {
++    struct Listener: Hashable, CustomStringConvertible {
 +        let family: Int32
 +        let address: [UInt8]
 +        let port: Int
@@ -748,13 +1474,25 @@ index 0000000..dc01bf7
 +        return out
 +    }
 +
-+    /// Why `listeners` (this process's) aren't a loopback-only listener on `port`, or nil when they are: at least one
-+    /// listens on the port, and every one on it is on 127.0.0.1 or ::1.
-+    static func problem(_ listeners: [Listener], port: Int) -> String? {
-+        let mine = listeners.filter { $0.port == port }
-+        if mine.isEmpty { return "nothing" }
-+        let others = mine.filter { !$0.isLoopback }
-+        return others.isEmpty ? nil : others.map(\.description).joined(separator: ", ")
++    /// Why `listeners` (this process's) aren't loopback only, or nil when they are: every one is on 127.0.0.1 or ::1,
++    /// and each of `ports` has one.
++    enum Problem: Equatable {
++        case notLoopback(String)
++        case missing(Int)
++    }
++
++    /// The listeners in AFTER that weren't in BEFORE and aren't on one of `ports`: a listener the start made that
++    /// nobody expected (one of the server's that its guard doesn't filter, say).
++    static func unexpected(before: [Listener], after: [Listener], ports: [Int]) -> [Listener] {
++        let old = Swift.Set(before)
++        return after.filter { !old.contains($0) && !ports.contains($0.port) }
++    }
++
++    static func problem(_ listeners: [Listener], ports: [Int]) -> Problem? {
++        let others = listeners.filter { !$0.isLoopback }
++        if !others.isEmpty { return .notLoopback(others.map(\.description).joined(separator: ", ")) }
++        if let port = ports.first(where: { p in !listeners.contains { $0.port == p } }) { return .missing(port) }
++        return nil
 +    }
 +}
 +
@@ -772,6 +1510,13 @@ index 0000000..dc01bf7
 +        return text
 +    }
 +
++    /// A password for Apple's server, made for one run (8 letters and digits: VNC authentication uses 8); it never
++    /// leaves this process.
++    static func make() -> String {
++        let letters = Array("ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789")
++        return String((0..<8).map { _ in letters[Int(arc4random_uniform(UInt32(letters.count)))] })
++    }
++
 +    static func check(_ text: String) throws {
 +        guard (6...64).contains(text.count) else {
 +            throw LoopbackVNCError.badPassword("must be 6 to 64 characters long")
@@ -782,25 +1527,31 @@ index 0000000..dc01bf7
 +    }
 +}
 +
-+/// The server itself (the type's comment above): started with no VM, checked, then given the VM.
++/// The live view itself (the type's comment above): Apple's server started with no VM, guarded and checked, its front
++/// door started, then the VM given.
 +@MainActor
 +final class LoopbackVNCServer {
 +    let port: Int
++    /// Apple's server's own port (127.0.0.1, a free one; only the front door's connections reach it).
++    let serverPort: Int
 +    private var server: Dynamic?
++    private var door: LoopbackFrontDoor?
 +
-+    private init(port: Int, server: Dynamic) {
++    private init(port: Int, serverPort: Int, server: Dynamic, door: LoopbackFrontDoor) {
 +        self.port = port
++        self.serverPort = serverPort
 +        self.server = server
++        self.door = door
 +    }
 +
-+    /// Starts the server on 127.0.0.1:`port` with `password` for `virtualMachine` (not started yet: nil for the
++    /// Starts the live view on 127.0.0.1:`port` with `password` for `virtualMachine` (not started yet: nil for the
 +    /// check, which has none), and checks it (the guards above). Throws, with nothing left listening, when any of them
-+    /// doesn't hold. The VM is given before the server starts, as Lume gives it.
++    /// doesn't hold. The VM is given before Apple's server starts, as Lume gives it.
 +    ///
-+    /// Apple's server ends this process (a trap: the VM goes off with it) in two cases seen here: a client whose
-+    /// SetEncodings leaves out DesktopSize (-223; Screen Sharing's and Lume's own clients send it), and a connection
-+    /// that comes after another one went away before finishing its handshake. The second needs no password: any
-+    /// program on this Mac that can reach the port can end the VM that way (a denial of service, no way in).
++    /// Apple's server ends this process (a trap: the VM goes off with it) in cases seen here when viewers talk to it
++    /// directly: a viewer whose SetEncodings leaves out DesktopSize (-223), and a connection after another one went
++    /// away before finishing its handshake (no password needed). The front door is there so that neither can happen:
++    /// no viewer talks to it directly.
 +    static func start(
 +        port: Int, password: String, virtualMachine: VZVirtualMachine? = nil,
 +        guardFunctions: LoopbackGuard? = LoopbackGuard.loaded()
@@ -810,11 +1561,13 @@ index 0000000..dc01bf7
 +        guard let guardFunctions else { throw LoopbackVNCError.noGuard }
 +        guard available() else { throw LoopbackVNCError.unavailable }
 +        guard guardFunctions.guardWorks() else { throw LoopbackVNCError.guardNotInEffect }
++        let serverPassword = LoopbackVNCPassword.make()
++        guard let listenersBefore = LoopbackListeners.tcp() else { throw LoopbackVNCError.cantCheck(port) }
 +        guardFunctions.arm(1)
 +        defer { guardFunctions.arm(0) }
-+        let before = guardFunctions.rewrites()
-+        let security = Dynamic._VZVNCAuthenticationSecurityConfiguration(password: password)
-+        let server = Dynamic._VZVNCServer(port: port, queue: DispatchQueue.main, securityConfiguration: security)
++        let before = (rewrites: guardFunctions.rewrites(), filters: guardFunctions.filters())
++        let security = Dynamic._VZVNCAuthenticationSecurityConfiguration(password: serverPassword)
++        let server = Dynamic._VZVNCServer(port: 0, queue: DispatchQueue.main, securityConfiguration: security)
 +        if let virtualMachine {
 +            server.virtualMachine = virtualMachine
 +        }
@@ -828,22 +1581,82 @@ index 0000000..dc01bf7
 +            try? await Task.sleep(nanoseconds: 50_000_000)
 +        }
 +        guardFunctions.arm(0)
++        var door: LoopbackFrontDoor?
 +        func fail(_ error: LoopbackVNCError) -> LoopbackVNCError {
++            door?.stop()
 +            server.stop()
 +            return error
 +        }
-+        guard assigned == port else { throw fail(.notStarted(port)) }
-+        guard let listeners = LoopbackListeners.tcp() else { throw fail(.cantCheck(port)) }
-+        if let seen = LoopbackListeners.problem(listeners, port: port) {
-+            throw fail(seen == "nothing" ? .notStarted(port) : .notLoopbackOnly(port, seen))
++        guard assigned != 0 else { throw fail(.serverNotStarted) }
++        guard guardFunctions.filters() > before.filters else {
++            throw fail(.notFiltered("its connection handler wasn't wrapped"))
 +        }
++        // A connection the front door didn't list: closed before Apple's server sees it (it sends nothing). Off the
++        // main actor: the guard's wrapper runs on the server's queue, the main one.
++        let turnedAway = guardFunctions.turnedAway()
++        let probe = await Task.detached { Self.probeUnlisted(port: assigned) }.value
++        guard probe == .closedWithNothing, guardFunctions.turnedAway() > turnedAway else {
++            throw fail(.notFiltered(probe == .greeted ? "a connection it didn't list was greeted" : "no answer"))
++        }
++        do {
++            door = try LoopbackFrontDoor.start(
++                port: port, password: password,
++                upstream: upstream(port: assigned, password: serverPassword, guardFunctions: guardFunctions))
++        } catch {
++            throw fail(.notStarted(port))
++        }
++        guard let listeners = LoopbackListeners.tcp() else { throw fail(.cantCheck(port)) }
++        switch LoopbackListeners.problem(listeners, ports: [port, assigned]) {
++        case .notLoopback(let seen)?: throw fail(.notLoopbackOnly(port, seen))
++        case .missing(let p)?: throw fail(p == port ? .notStarted(port) : .serverNotStarted)
++        case nil: break
++        }
++        let extra = LoopbackListeners.unexpected(before: listenersBefore, after: listeners, ports: [port, assigned])
++        guard extra.isEmpty else { throw fail(.unexpectedListener(extra.map(\.description).joined(separator: ", "))) }
 +        Logger.info(
 +            "Loopback live view listening",
 +            metadata: [
-+                "address": "127.0.0.1:\(port)", "only": "loopback",
-+                "guard": guardFunctions.rewrites() > before ? "rewrote the wildcard" : "nothing to rewrite",
++                "address": "127.0.0.1:\(port)", "only": "loopback", "frontDoor": "yes",
++                "guard": guardFunctions.rewrites() > before.rewrites ? "rewrote the wildcard" : "nothing to rewrite",
 +            ])
-+        return LoopbackVNCServer(port: port, server: server)
++        return LoopbackVNCServer(port: port, serverPort: assigned, server: server, door: door!)
++    }
++
++    /// Apple's server, as the front door reaches it: its port, its password, and the guard's list. Made here, not in
++    /// start(), so the closures (called on the front door's threads) aren't main-actor isolated.
++    nonisolated static func upstream(port: Int, password: String, guardFunctions: LoopbackGuard) -> LoopbackFrontDoor.Upstream {
++        let allow = guardFunctions.allow
++        let revoke = guardFunctions.revoke
++        return LoopbackFrontDoor.Upstream(
++            port: port, password: password, allow: { allow(Int32($0)) == 0 }, revoke: { revoke(Int32($0)) })
++    }
++
++    enum Probe: Equatable, Sendable { case closedWithNothing, greeted, noAnswer }
++
++    /// What a connection to 127.0.0.1:PORT from a source port nobody listed gets within 2 s.
++    nonisolated static func probeUnlisted(port: Int) -> Probe {
++        let fd = socket(AF_INET, SOCK_STREAM, 0)
++        guard fd >= 0 else { return .noAnswer }
++        defer { close(fd) }
++        var on: Int32 = 1
++        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
++        var timeout = timeval(tv_sec: 2, tv_usec: 0)
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
++        var address = sockaddr_in()
++        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
++        address.sin_family = sa_family_t(AF_INET)
++        address.sin_port = in_port_t(UInt16(port).bigEndian)
++        address.sin_addr.s_addr = UInt32(0x7f00_0001).bigEndian
++        let connected = withUnsafePointer(to: &address) {
++            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
++            }
++        }
++        guard connected else { return .noAnswer }
++        var byte: UInt8 = 0
++        let n = read(fd, &byte, 1)
++        if n > 0 { return .greeted }
++        return n == 0 || errno == ECONNRESET ? .closedWithNothing : .noAnswer
 +    }
 +
 +    /// Whether this Mac's Virtualization framework has the private classes and the methods this uses, looked up with the
@@ -860,16 +1673,463 @@ index 0000000..dc01bf7
 +    }
 +
 +    func stop() {
++        door?.stop()
++        door = nil
 +        server?.stop()
 +        server = nil
 +    }
 +}
+diff --git a/libs/lume/tests/LoopbackFrontDoorTests.swift b/libs/lume/tests/LoopbackFrontDoorTests.swift
+new file mode 100644
+index 0000000..0326af2
+--- /dev/null
++++ b/libs/lume/tests/LoopbackFrontDoorTests.swift
+@@ -0,0 +1,439 @@
++import Darwin
++import Foundation
++import Testing
++
++@testable import lume
++
++// MARK: - A stand-in for Apple's VNC server
++
++/// What Apple's server would have seen on one connection: whether its handshake finished (through ServerInit), the
++/// ClientInit's shared flag, the source port, and every byte after ServerInit.
++private struct Seen: Sendable {
++    var sourcePort = 0
++    var handshake = false
++    var shared: UInt8?
++    var after: [UInt8] = []
++    var closed = false
++}
++
++/// RFB 3.8 with VNC authentication under PASSWORD, ServerInit 1920x1080 "stand-in", then it records what comes.
++private final class StandIn: @unchecked Sendable {
++    static let serverInit: [UInt8] = [0x07, 0x80, 0x04, 0x38] + [32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]
++        + RFBWire.be32(8) + Array("stand-in".utf8)
++    let port: Int
++    let password: String
++    private let fd: Int32
++    private let lock = NSLock()
++    private var seen: [Seen] = []
++
++    init(password: String = "Inner5pw") throws {
++        self.password = password
++        let sock = socket(AF_INET, SOCK_STREAM, 0)
++        var a = sockaddr_in()
++        a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
++        a.sin_family = sa_family_t(AF_INET)
++        a.sin_addr.s_addr = UInt32(0x7f00_0001).bigEndian
++        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
++        let ok = withUnsafeMutablePointer(to: &a) {
++            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                bind(sock, $0, length) == 0 && listen(sock, 8) == 0 && getsockname(sock, $0, &length) == 0
++            }
++        }
++        guard ok else {
++            close(sock)
++            throw POSIXError(.EADDRINUSE)
++        }
++        fd = sock
++        port = Int(UInt16(bigEndian: a.sin_port))
++        Thread.detachNewThread { [self] in
++            while true {
++                let c = accept(fd, nil, nil)
++                guard c >= 0 else { return }
++                let index = lock.withLock { seen.append(Seen()); return seen.count - 1 }
++                Thread.detachNewThread { [self] in serve(c, index) }
++            }
++        }
++    }
++
++    deinit { close(fd) }
++
++    var connections: [Seen] { lock.withLock { seen } }
++
++    private func update(_ i: Int, _ change: (inout Seen) -> Void) { lock.withLock { change(&seen[i]) } }
++
++    private func serve(_ c: Int32, _ i: Int) {
++        defer { close(c) }
++        var on: Int32 = 1
++        setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
++        var peer = sockaddr_in()
++        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
++        _ = withUnsafeMutablePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(c, $0, &length) } }
++        update(i) { $0.sourcePort = Int(UInt16(bigEndian: peer.sin_port)) }
++        do {
++            try LoopbackFrontDoor.writeAll(c, RFBWire.version38)
++            _ = try LoopbackFrontDoor.read(c, 12)
++            try LoopbackFrontDoor.writeAll(c, [1, 2])
++            guard try LoopbackFrontDoor.read(c, 1) == [2] else { return }
++            let challenge = Array(0..<16).map { UInt8($0 * 7) }
++            try LoopbackFrontDoor.writeAll(c, challenge)
++            let ok = try LoopbackFrontDoor.read(c, 16) == RFBWire.vncResponse(password: password, challenge: challenge)
++            try LoopbackFrontDoor.writeAll(c, RFBWire.be32(ok ? 0 : 1))
++            guard ok else { return }
++            let shared = try LoopbackFrontDoor.read(c, 1)[0]
++            try LoopbackFrontDoor.writeAll(c, Self.serverInit)
++            update(i) {
++                $0.handshake = true
++                $0.shared = shared
++            }
++            var buffer = [UInt8](repeating: 0, count: 4096)
++            while true {
++                let n = Darwin.read(c, &buffer, buffer.count)
++                guard n > 0 else { break }
++                let got = Array(buffer[0..<n])
++                update(i) { $0.after += got }
++            }
++        } catch {}
++        update(i) { $0.closed = true }
++    }
++
++    /// Waits (up to 5 s) until CONDITION holds of what it has seen.
++    func wait(_ condition: ([Seen]) -> Bool) -> Bool {
++        for _ in 0..<100 {
++            if condition(connections) { return true }
++            Thread.sleep(forTimeInterval: 0.05)
++        }
++        return condition(connections)
++    }
++}
++
++// MARK: - A viewer
++
++private final class Viewer {
++    private(set) var fd: Int32
++
++    init(port: Int) throws {
++        fd = socket(AF_INET, SOCK_STREAM, 0)
++        var on: Int32 = 1
++        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
++        var t = timeval(tv_sec: 5, tv_usec: 0)
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, socklen_t(MemoryLayout<timeval>.size))
++        var a = sockaddr_in()
++        a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
++        a.sin_family = sa_family_t(AF_INET)
++        a.sin_port = in_port_t(UInt16(port).bigEndian)
++        a.sin_addr.s_addr = UInt32(0x7f00_0001).bigEndian
++        let ok = withUnsafePointer(to: &a) {
++            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
++        }
++        guard ok else { throw POSIXError(.ECONNREFUSED) }
++    }
++
++    deinit { hangUp() }
++
++    /// Closes the connection (once).
++    func hangUp() {
++        if fd >= 0 { close(fd) }
++        fd = -1
++    }
++
++    func send(_ bytes: [UInt8]) throws { try LoopbackFrontDoor.writeAll(fd, bytes) }
++    func receive(_ n: Int) throws -> [UInt8] { try LoopbackFrontDoor.read(fd, n) }
++
++    /// RFB 3.8 (or VERSION) with PASSWORD: the SecurityResult (0: accepted).
++    func authenticate(_ password: String, version: String = "RFB 003.008\n") throws -> UInt32 {
++        #expect(try receive(12) == RFBWire.version38)
++        try send(Array(version.utf8))
++        if version == "RFB 003.003\n" {
++            #expect(RFBWire.u32(try receive(4)[...]) == 2)
++        } else {
++            #expect(try receive(2) == [1, 2])
++            try send([2])
++        }
++        try send(RFBWire.vncResponse(password: password, challenge: try receive(16))!)
++        return RFBWire.u32(try receive(4)[...])
++    }
++
++    /// Authenticated, ClientInit (not shared: the front door asks Apple's server for a shared session anyway), ServerInit.
++    func connect(_ password: String, version: String = "RFB 003.008\n") throws -> [UInt8] {
++        guard try authenticate(password, version: version) == 0 else { return [] }
++        try send([0])
++        return try receive(StandIn.serverInit.count)
++    }
++
++    /// Whether the other side closed (EOF) within the read timeout.
++    func closedByPeer() -> Bool {
++        var byte: UInt8 = 0
++        while true {
++            let n = Darwin.read(fd, &byte, 1)
++            if n == 0 { return true }
++            if n < 0 { return errno == ECONNRESET }
++        }
++    }
++}
++
++private func frontDoor(_ standIn: StandIn, password: String = "Viewer7pw", maxViewers: Int = 8, listed: Listed = Listed())
++    throws -> LoopbackFrontDoor
++{
++    try LoopbackFrontDoor.start(
++        port: 0, password: password,
++        upstream: LoopbackFrontDoor.Upstream(
++            port: standIn.port, password: standIn.password,
++            allow: { listed.add($0); return true }, revoke: { listed.remove($0) }),
++        maxViewers: maxViewers, handshakeSeconds: 3)
++}
++
++private final class Listed: @unchecked Sendable {
++    private let lock = NSLock()
++    private var ports: [Int] = []
++    func add(_ p: Int) { lock.withLock { ports.append(p) } }
++    func remove(_ p: Int) { lock.withLock { ports.removeAll { $0 == p } } }
++    var all: [Int] { lock.withLock { ports } }
++}
++
++private let desktopSize = RFBWire.be32(UInt32(bitPattern: -223))
++
++// MARK: - The wire
++
++@Suite("The loopback live view's RFB: versions, VNC authentication, a viewer's messages")
++struct LoopbackRFBWireTests {
++    @Test("a viewer's version: 3.3, 3.7, 3.8 and later; nothing else")
++    func versions() {
++        func minor(_ s: String) -> Int? { RFBWire.minorVersion(Array(s.utf8)) }
++        #expect(minor("RFB 003.008\n") == 8)
++        #expect(minor("RFB 003.889\n") == 8)
++        #expect(minor("RFB 003.007\n") == 7)
++        #expect(minor("RFB 003.003\n") == 3)
++        #expect(minor("RFB 003.005\n") == 3)
++        #expect(minor("RFB 003.002\n") == nil)
++        #expect(minor("GET / HTTP/1.1\r\n") == nil)
++        #expect(minor("GET / HTTP/1") == nil)
++        #expect(minor("RFB 004.000\n") == nil)
++        #expect(minor("RFB 003.00a\n") == nil)
++        #expect(minor("RFB 003.008\r") == nil)
++    }
++
++    @Test("VNC authentication's DES response matches known answers")
++    func vncResponse() {
++        // Computed independently (a plain DES implementation; RFB 3.8, 7.2.2).
++        #expect(
++            RFBWire.vncResponse(password: "Ab3dEf7h", challenge: Array(0..<16))
++                == hex("4bac91fed2322a73783d686a4e9d49f5"))
++        #expect(
++            RFBWire.vncResponse(password: "pw", challenge: [UInt8](repeating: 0xff, count: 16))
++                == hex("fddb9d402a0271b4fddb9d402a0271b4"))
++        // Only the first 8 characters count; the challenge must be 16 bytes.
++        #expect(
++            RFBWire.vncResponse(password: "Ab3dEf7hXYZ", challenge: Array(0..<16))
++                == RFBWire.vncResponse(password: "Ab3dEf7h", challenge: Array(0..<16)))
++        #expect(RFBWire.vncResponse(password: "pw", challenge: [1, 2, 3]) == nil)
++    }
++
++    @Test("every SetEncodings has DesktopSize, once")
++    func setEncodings() {
++        #expect(RFBWire.setEncodings([0]) == [2, 0, 0, 2] + RFBWire.be32(0) + desktopSize)
++        #expect(RFBWire.setEncodings([]) == [2, 0, 0, 1] + desktopSize)
++        #expect(RFBWire.setEncodings([16, -223, 0]) == [2, 0, 0, 3] + RFBWire.be32(16) + desktopSize + RFBWire.be32(0))
++    }
++
++    @Test("a viewer's messages: each whole by its own length, DesktopSize added, anything else refused")
++    func clientMessages() throws {
++        func parse(_ bytes: [UInt8]) throws -> (RFBWire.ClientMessage, Int) {
++            var at = 0
++            let message = try RFBWire.nextClientMessage { n in
++                guard at + n <= bytes.count else { throw LoopbackFrontDoor.Failure.closed }
++                defer { at += n }
++                return Array(bytes[at..<(at + n)])
++            }
++            return (message, at)
++        }
++        let key: [UInt8] = [4, 1, 0, 0, 0, 0, 0, 0x61]
++        #expect(try parse(key + [9, 9]) == (.forward(key), 8))
++        let pointer: [UInt8] = [5, 1, 0, 10, 0, 20]
++        #expect(try parse(pointer) == (.forward(pointer), 6))
++        let update: [UInt8] = [3, 1, 0, 0, 0, 0, 7, 128, 4, 56]
++        #expect(try parse(update) == (.forward(update), 10))
++        let format: [UInt8] = [0, 0, 0, 0] + [UInt8](repeating: 1, count: 16)
++        #expect(try parse(format) == (.forward(format), 20))
++        // Raw only: DesktopSize added; with it: as sent.
++        #expect(try parse([2, 0, 0, 1] + RFBWire.be32(0)) == (.forward([2, 0, 0, 2] + RFBWire.be32(0) + desktopSize), 8))
++        #expect(try parse([2, 0, 0, 1] + desktopSize) == (.forward([2, 0, 0, 1] + desktopSize), 8))
++        let cut: [UInt8] = [6, 0, 0, 0] + RFBWire.be32(3) + Array("abc".utf8)
++        #expect(try parse(cut) == (.forward(cut), 11))
++        let extended: [UInt8] = [6, 0, 0, 0] + RFBWire.be32(UInt32(bitPattern: -4)) + [1, 2, 3, 4]
++        #expect(try parse(extended) == (.forward(extended), 12))
++        let fence: [UInt8] = [248, 0, 0, 0, 0, 0, 0, 1, 2, 9, 9]
++        #expect(try parse(fence) == (.forward(fence), 11))
++        let continuous: [UInt8] = [150, 1, 0, 0, 0, 0, 7, 128, 4, 56]
++        #expect(try parse(continuous) == (.forward(continuous), 10))
++        let size: [UInt8] = [251, 0, 7, 128, 4, 56, 1, 0] + [UInt8](repeating: 0, count: 16)
++        #expect(try parse(size) == (.forward(size), 24))
++        // Refused: an unknown type, too much clipboard, too many encodings, a long fence.
++        if case .refuse = try parse([7, 0, 0, 0]).0 {} else { Issue.record("type 7 passed") }
++        if case .refuse = try parse([255, 0, 0, 0]).0 {} else { Issue.record("type 255 passed") }
++        if case .refuse = try parse([6, 0, 0, 0] + RFBWire.be32(2 << 20)).0 {} else { Issue.record("2 MB clipboard passed") }
++        if case .refuse = try parse([6, 0, 0, 0] + RFBWire.be32(0x8000_0000)).0 {} else { Issue.record("Int32.min passed") }
++        if case .refuse = try parse([2, 0, 0x10, 0x00]).0 {} else { Issue.record("4096 encodings passed") }
++        if case .refuse = try parse([248, 0, 0, 0, 0, 0, 0, 0, 65]).0 {} else { Issue.record("a long fence passed") }
++        // Part of a message: nothing to forward (the viewer went).
++        #expect(throws: LoopbackFrontDoor.Failure.closed) { _ = try parse([4, 1, 0]) }
++        #expect(throws: LoopbackFrontDoor.Failure.closed) { _ = try parse([2, 0, 0, 2] + RFBWire.be32(0)) }
++    }
++}
++
++private func hex(_ s: String) -> [UInt8] {
++    stride(from: 0, to: s.count, by: 2).map {
++        UInt8(s[s.index(s.startIndex, offsetBy: $0)..<s.index(s.startIndex, offsetBy: $0 + 2)], radix: 16)!
++    }
++}
++
++// MARK: - The front door
++
++@Suite("The loopback live view's front door: only an authenticated viewer reaches Apple's server, whole", .serialized)
++struct LoopbackFrontDoorTests {
++    @Test("a viewer with the password: the server's whole handshake, DesktopSize first, then its messages, whole")
++    func viewerThrough() throws {
++        let standIn = try StandIn()
++        let listed = Listed()
++        let door = try frontDoor(standIn, listed: listed)
++        defer { door.stop() }
++        let viewer = try Viewer(port: door.port)
++        #expect(try viewer.connect("Viewer7pw") == StandIn.serverInit)
++        #expect(standIn.wait { $0.count == 1 && $0[0].handshake })
++        let first = standIn.connections[0]
++        #expect(first.shared == 1)  // shared, whatever the viewer asked
++        #expect(listed.all == [first.sourcePort])  // its source port was listed before it connected
++        // Raw only from the viewer: DesktopSize added. A key: as sent.
++        try viewer.send([2, 0, 0, 1] + RFBWire.be32(0))
++        try viewer.send([4, 1, 0, 0, 0, 0, 0, 0x61])
++        let expected = RFBWire.setEncodings([0]) + [2, 0, 0, 2] + RFBWire.be32(0) + desktopSize + [4, 1, 0, 0, 0, 0, 0, 0x61]
++        #expect(standIn.wait { $0[0].after == expected })
++        // The server's bytes reach the viewer as they are (here: none until it's asked); the viewer goes mid-message.
++        try viewer.send([5, 0, 0])
++        viewer.hangUp()
++        #expect(standIn.wait { $0[0].closed })
++        #expect(standIn.connections[0].after == expected)  // never part of a message
++        #expect(door.upstreamCounts == (1, 1))
++    }
++
++    @Test("3.3 and 3.7 viewers too")
++    func olderViewers() throws {
++        let standIn = try StandIn()
++        let door = try frontDoor(standIn)
++        defer { door.stop() }
++        for version in ["RFB 003.003\n", "RFB 003.007\n", "RFB 003.889\n"] {
++            let viewer = try Viewer(port: door.port)
++            #expect(try viewer.connect("Viewer7pw", version: version) == StandIn.serverInit, "\(version)")
++        }
++        #expect(standIn.wait { $0.count == 3 && $0.allSatisfy(\.handshake) })
++    }
++
++    @Test("never past the front door: connect-and-close, an HTTP request, a wrong password, a drop before ClientInit")
++    func turnedAway() throws {
++        let standIn = try StandIn()
++        let door = try frontDoor(standIn)
++        defer { door.stop() }
++        do {  // connect and close
++            let v = try Viewer(port: door.port)
++            v.hangUp()
++        }
++        do {  // an HTTP request (what a web page on this Mac can send to 127.0.0.1)
++            let v = try Viewer(port: door.port)
++            #expect(try v.receive(12) == RFBWire.version38)
++            try v.send(Array("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".utf8))
++            #expect(v.closedByPeer())
++        }
++        do {  // a wrong password: refused, with the reason (3.8), then closed
++            let v = try Viewer(port: door.port)
++            #expect(try v.authenticate("wrong-pw") == 1)
++            #expect(v.closedByPeer())
++        }
++        do {  // a drop mid-version, mid-authentication, after it, before ClientInit
++            let a = try Viewer(port: door.port)
++            _ = try a.receive(12)
++            try a.send(Array("RFB 0".utf8))
++            a.hangUp()
++            let b = try Viewer(port: door.port)
++            _ = try b.receive(12)
++            try b.send(RFBWire.version38 + [2])
++            _ = try b.receive(2)
++            _ = try b.receive(16)
++            try b.send([1, 2, 3])
++            b.hangUp()
++            let c = try Viewer(port: door.port)
++            #expect(try c.authenticate("Viewer7pw") == 0)
++            c.hangUp()
++        }
++        Thread.sleep(forTimeInterval: 0.5)
++        #expect(standIn.connections.isEmpty)
++        #expect(door.upstreamCounts == (0, 0))
++        // And the next viewer gets through.
++        let viewer = try Viewer(port: door.port)
++        #expect(try viewer.connect("Viewer7pw") == StandIn.serverInit)
++        #expect(standIn.wait { $0.count == 1 && $0[0].handshake })
++    }
++
++    @Test("a viewer that goes during the server's handshake leaves the front door to finish it")
++    func dropDuringUpstreamHandshake() throws {
++        let standIn = try StandIn()
++        let door = try frontDoor(standIn)
++        defer { door.stop() }
++        let viewer = try Viewer(port: door.port)
++        #expect(try viewer.authenticate("Viewer7pw") == 0)
++        try viewer.send([1])  // ClientInit, then gone at once
++        viewer.hangUp()
++        #expect(standIn.wait { $0.count == 1 && $0[0].closed })
++        let seen = standIn.connections[0]
++        #expect(seen.handshake)
++        #expect(seen.after == RFBWire.setEncodings([0]))
++        #expect(door.upstreamCounts == (1, 1))
++    }
++
++    @Test("a message the front door doesn't pass on ends that viewer only, after whole messages")
++    func unknownMessage() throws {
++        let standIn = try StandIn()
++        let door = try frontDoor(standIn)
++        defer { door.stop() }
++        let viewer = try Viewer(port: door.port)
++        _ = try viewer.connect("Viewer7pw")
++        try viewer.send([4, 1, 0, 0, 0, 0, 0, 0x61] + [7, 1, 2, 3])
++        #expect(viewer.closedByPeer())
++        #expect(standIn.wait { $0.count == 1 && $0[0].closed })
++        #expect(standIn.connections[0].after == RFBWire.setEncodings([0]) + [4, 1, 0, 0, 0, 0, 0, 0x61])
++        let next = try Viewer(port: door.port)
++        #expect(try next.connect("Viewer7pw") == StandIn.serverInit)
++    }
++
++    @Test("two viewers at once; a limit on viewers; stop frees the port and ends them")
++    func viewersAndStop() throws {
++        let standIn = try StandIn()
++        let door = try frontDoor(standIn, maxViewers: 2)
++        let a = try Viewer(port: door.port)
++        let b = try Viewer(port: door.port)
++        #expect(try a.connect("Viewer7pw") == StandIn.serverInit)
++        #expect(try b.connect("Viewer7pw") == StandIn.serverInit)
++        let c = try Viewer(port: door.port)  // a third: closed before it's greeted
++        #expect(c.closedByPeer())
++        #expect(standIn.wait { $0.count == 2 && $0.allSatisfy(\.handshake) })
++        let port = door.port
++        door.stop()
++        #expect(a.closedByPeer())
++        #expect(b.closedByPeer())
++        #expect(standIn.wait { $0.count == 2 && $0.allSatisfy(\.closed) })
++        #expect(throws: (any Error).self) { _ = try Viewer(port: port) }
++    }
++
++    @Test("a source port the guard won't list: no connection to the server")
++    func notListed() throws {
++        let standIn = try StandIn()
++        let door = try LoopbackFrontDoor.start(
++            port: 0, password: "Viewer7pw",
++            upstream: LoopbackFrontDoor.Upstream(
++                port: standIn.port, password: standIn.password, allow: { _ in false }, revoke: { _ in }))
++        defer { door.stop() }
++        let viewer = try Viewer(port: door.port)
++        #expect(try viewer.authenticate("Viewer7pw") == 0)
++        try viewer.send([1])
++        #expect(viewer.closedByPeer())
++        #expect(standIn.connections.isEmpty)
++    }
++}
 diff --git a/libs/lume/tests/LoopbackVNCTests.swift b/libs/lume/tests/LoopbackVNCTests.swift
 new file mode 100644
-index 0000000..49395c1
+index 0000000..0c388df
 --- /dev/null
 +++ b/libs/lume/tests/LoopbackVNCTests.swift
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,228 @@
 +import ArgumentParser
 +import Darwin
 +import Foundation
@@ -1020,23 +2280,32 @@ index 0000000..49395c1
 +        }
 +    }
 +
-+    @Test("the listener check: 127.0.0.1 or ::1 only, and at least one")
++    @Test("the listener check: every listener on 127.0.0.1 or ::1, and one on each port named")
 +    func listenerCheck() throws {
 +        let p = 6123
++        let q = 51234
 +        let lo4 = listener(AF_INET, [127, 0, 0, 1], p)
 +        let lo6 = listener(AF_INET6, [UInt8](repeating: 0, count: 15) + [1], p)
++        let server = listener(AF_INET, [127, 0, 0, 1], q)
 +        let any4 = listener(AF_INET, [0, 0, 0, 0], p)
-+        let any6 = listener(AF_INET6, [UInt8](repeating: 0, count: 16), p)
-+        let lan = listener(AF_INET, [192, 168, 4, 23], p)
-+        #expect(LoopbackListeners.problem([lo4], port: p) == nil)
-+        #expect(LoopbackListeners.problem([lo4, lo6], port: p) == nil)
-+        #expect(LoopbackListeners.problem([lo4, listener(AF_INET, [0, 0, 0, 0], p + 1)], port: p) == nil)
-+        #expect(LoopbackListeners.problem([], port: p) == "nothing")
-+        #expect(LoopbackListeners.problem([listener(AF_INET, [127, 0, 0, 1], p + 1)], port: p) == "nothing")
-+        #expect(LoopbackListeners.problem([lo4, any4], port: p) == "0.0.0.0:\(p)")
-+        #expect(LoopbackListeners.problem([any6], port: p) == "[::]:\(p)")
-+        #expect(LoopbackListeners.problem([lo4, lan], port: p) == "192.168.4.23:\(p)")
++        let any6 = listener(AF_INET6, [UInt8](repeating: 0, count: 16), q)
++        let lan = listener(AF_INET, [192, 168, 4, 23], 7000)
++        #expect(LoopbackListeners.problem([lo4, server], ports: [p, q]) == nil)
++        #expect(LoopbackListeners.problem([lo4, lo6, server], ports: [p, q]) == nil)
++        #expect(LoopbackListeners.problem([lo4, server, listener(AF_INET, [127, 0, 0, 1], 9)], ports: [p, q]) == nil)
++        #expect(LoopbackListeners.problem([], ports: [p, q]) == .missing(p))
++        #expect(LoopbackListeners.problem([lo4], ports: [p, q]) == .missing(q))
++        #expect(LoopbackListeners.problem([lo4, server, any4], ports: [p, q]) == .notLoopback("0.0.0.0:\(p)"))
++        #expect(LoopbackListeners.problem([lo4, any6], ports: [p, q]) == .notLoopback("[::]:\(q)"))
++        // Any listener of the run's, on any port, that isn't loopback.
++        #expect(LoopbackListeners.problem([lo4, server, lan], ports: [p, q]) == .notLoopback("192.168.4.23:7000"))
 +        #expect(!listener(AF_INET, [127, 0, 0, 2], p).isLoopback)
++        // A listener the start made besides the two: refused, wherever it listens; one that was there before: not.
++        let earlier = listener(AF_INET, [127, 0, 0, 1], 40000)
++        let extra = listener(AF_INET, [127, 0, 0, 1], 40001)
++        #expect(LoopbackListeners.unexpected(before: [earlier], after: [earlier, lo4, server], ports: [p, q]).isEmpty)
++        #expect(LoopbackListeners.unexpected(before: [earlier], after: [earlier, lo4, server, extra], ports: [p, q]) == [extra])
++        #expect(LoopbackListeners.unexpected(before: [], after: [lo4, lo6, server], ports: [p, q]).isEmpty)
 +
 +        // And what the kernel says of a real listener of this process's on 127.0.0.1.
 +        let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -1055,7 +2324,7 @@ index 0000000..49395c1
 +        let port = Int(UInt16(bigEndian: a.sin_port))
 +        let seen = try #require(LoopbackListeners.tcp())
 +        #expect(seen.contains(listener(AF_INET, [127, 0, 0, 1], port)))
-+        #expect(LoopbackListeners.problem(seen, port: port) == nil)
++        #expect(LoopbackListeners.problem(seen.filter { $0.port == port }, ports: [port]) == nil)
 +    }
 +
 +    @Test("without its guard library the live view refuses, and nothing is left on the port")
@@ -1071,7 +2340,9 @@ index 0000000..49395c1
 +        // (This test process wasn't linked with the guard: dlsym finds none of its functions.)
 +        #expect(LoopbackGuard.loaded() == nil)
 +        // And a guard whose interposer isn't in effect (functions that answer, nothing interposed): refused too.
-+        let inert = LoopbackGuard(arm: { _ in }, rewrites: { 0 })
++        let inert = LoopbackGuard(
++            arm: { _ in }, rewrites: { 0 }, filters: { 0 }, turnedAway: { 0 }, letThrough: { 0 }, allow: { _ in 0 },
++            revoke: { _ in })
 +        #expect(!inert.guardWorks())
 +        await #expect(throws: LoopbackVNCError.guardNotInEffect) {
 +            _ = try await LoopbackVNCServer.start(port: port, password: "Ab3dEf7h", guardFunctions: inert)

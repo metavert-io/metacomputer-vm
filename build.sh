@@ -86,7 +86,9 @@ done
 "$OUT/lume" type --help >/dev/null 2>&1 || die "the built binary lacks the type command"
 if [ -n "$TEST" ]; then
   # The loopback live view for real, with no VM: Virtualization's VNC server inside its guards on a free port of
-  # 127.0.0.1, greeted there, refused on this Mac's other addresses, then stopped (it never listens elsewhere).
+  # 127.0.0.1 (only the front door's own connections let through), its front door on another; a viewer through the
+  # front door to the server's ServerInit, a wrong password turned away, neither port reached on this Mac's other
+  # addresses; then stopped (it never listens elsewhere).
   echo "==> the loopback live view, with no VM"
   "$OUT/lume" vnc-loopback-check || die "the loopback live view doesn't serve on 127.0.0.1 only on this Mac (above)"
 fi

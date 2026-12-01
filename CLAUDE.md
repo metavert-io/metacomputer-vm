@@ -39,16 +39,22 @@ release plus patches:
     a VM without `--network` is refused, so it never falls back to NAT.
     `run --network none` is refused.
   - `0007`: the loopback live view, `run --vnc loopback --vnc-port PORT
-    --vnc-password-file FILE`: Virtualization's own VNC server (the private
-    `_VZVNCServer`) on 127.0.0.1 only, inside its guards (the private
-    classes looked up first; the loopback guard library's interposers on
+    --vnc-password-file FILE`: a front door (`src/VNC/LoopbackFrontDoor.swift`)
+    on 127.0.0.1:PORT that does the VNC handshake and authentication itself
+    and only then connects that viewer to Virtualization's own VNC server
+    (the private `_VZVNCServer`), finishing that handshake itself and relaying
+    whole messages, DesktopSize added to every SetEncodings. The server runs
+    on a free loopback port inside its guards (the private classes looked up
+    first; the loopback guard library's interposers on
     `nw_parameters_set_local_endpoint`, `nw_listener_create` and
     `nw_listener_create_with_port`, checked to take effect, armed around its
-    start; the process's listeners read back with libproc), the VM attached
-    only once they hold; otherwise exactly `--vnc disabled`. `lume serve` and MCP
-    refuse it. The hidden `vnc-loopback-check` runs it with no VM. The
-    guard's C source is `libs/lume/mcomp/vnc-loopback-guard.c` (outside
-    SwiftPM's targets: `build.sh` builds it).
+    start; its wrapper on `nw_listener_set_new_connection_handler`, which lets
+    through only the front door's listed source ports; the process's
+    listeners read back with libproc), the VM attached only once they hold;
+    otherwise exactly `--vnc disabled`. `lume serve` and MCP refuse it. The
+    hidden `vnc-loopback-check` runs it with no VM, a viewer through to
+    ServerInit. The guard's C source is `libs/lume/mcomp/vnc-loopback-guard.c`
+    (outside SwiftPM's targets: `build.sh` builds it).
 - Everything else stays Lume's, and users depend on it: the `~/.lume` VM
   storage, the settings file (`~/.config/lume/config.yaml`), the `LUME_*`
   environment variables, the `lume serve` API, `Lume.Version.current` (the
@@ -169,9 +175,16 @@ Things that bit before:
   without DesktopSize (-223) and on a connection that follows one that left
   before its handshake; with no VM given, a client's late disconnect crashes
   it too (the check exits before). Give it the VM before `start`, as Lume
-  does. A front door that does the VNC handshake itself (CommonCrypto's DES)
-  and connects to Apple's server only for a client that passed would keep
-  the second case out; not built.
+  does. That's why no viewer reaches it except through the front door: keep
+  every connection to it a whole handshake (the front door finishes it even
+  when its viewer has gone), every SetEncodings with DesktopSize, every
+  message whole. It takes `initWithPort:0` (a free port, read back from
+  `port`), sets its handler with `nw_listener_set_new_connection_handler`
+  (the filter wraps it; a listener given a handler any other way fails the
+  run's "wrapped" check), greets with `RFB 003.008`, offers VNC
+  authentication, and with no VM still answers ServerInit (1280x720).
+- Every socket the front door uses sets `SO_NOSIGPIPE`: a write to a viewer
+  that went would otherwise end the process, and the VM with it.
 - A fresh disk's `/private/var/db/dslocal/nodes/Default` has no search bit
   (`drw-------`): nothing under it is visible from the host until
   `ensureDirectoryExecutable` runs.

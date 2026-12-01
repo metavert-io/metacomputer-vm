@@ -216,8 +216,20 @@ choose.
 
 **It uses a private Apple API.** No public API serves a VM's display; this is
 Virtualization.framework's own VNC server, `_VZVNCServer` (the class Lume's
-`--vnc enabled` uses). That class has no bind address: started as Lume starts
-it, it listens on every interface. So the run starts it inside its guards and
+`--vnc enabled` uses). No viewer talks to it, though: the run's **front door**
+is the one listener on `127.0.0.1:PORT`. It does the VNC handshake and
+authentication itself (DES through CommonCrypto), and only for a viewer that
+gave the password and sent its ClientInit does it connect to Apple's server,
+do that whole handshake itself (with a password of the server's own, made for
+the run, that never leaves the process) through ServerInit, send the server a
+SetEncodings with DesktopSize, and then relay: the server's bytes as they are,
+the viewer's message by message, each whole, DesktopSize added to every
+SetEncodings, and any message type it doesn't know (RFB 3.8's and the common
+extensions' are known) ending that viewer's connection. It speaks RFB 3.3, 3.7
+and 3.8 to viewers, takes eight at once and gives each 10 s to authenticate.
+
+Apple's server has no bind address: started as Lume starts it, it listens on
+every interface. So the run starts it on a free port, inside its guards, and
 gives it the VM only once they hold:
 
 1. **The private classes and methods** it calls are looked up first, with the
@@ -228,36 +240,59 @@ gives it the VM only once they hold:
    `nw_parameters_set_local_endpoint`, `nw_listener_create` and
    `nw_listener_create_with_port`: while armed, around this server's start
    only, any local address but a loopback one becomes 127.0.0.1, with the same
-   port. Every other call goes through unchanged. The run checks that the
-   interposer takes effect (a wildcard address set and read back) before it
-   arms it.
-3. **The listeners are read back** from the kernel (libproc): at least one on
-   the port, every one on 127.0.0.1 or ::1. Anything else stops the server
-   and the run, before the VM is attached.
+   port. The run checks that the interposer takes effect (a wildcard address
+   set and read back) before it arms it.
+3. **The connection filter**: the same library interposes
+   `nw_listener_set_new_connection_handler` and wraps the handler of every
+   listener made while it was armed. A connection reaches Apple's server only
+   when it comes from 127.0.0.1 and from a source port the front door listed
+   for it just before connecting (each listed once, for 10 s); any other is
+   cancelled before the server's code sees it. So no other program on this Mac
+   can talk to Apple's server, and nothing can leave it a half-finished
+   handshake. The run checks the handler was wrapped, and that a connection
+   it didn't list is closed with nothing sent.
+4. **The listeners are read back** from the kernel (libproc): every one the
+   run holds on 127.0.0.1 or ::1, the front door's and the server's among
+   them, and none other new since the start began (one the filter might not
+   cover). Anything else stops everything and the run, before the VM is
+   attached.
+
+Every other Network.framework call goes through unchanged.
 
 **If Apple changes them:** a missing class or method refuses before anything is
-made. A change in how the server binds that the guard doesn't see is stopped by
-the listener check, and the run fails, saying why: for that moment a listener on
-another address would have existed, with the password and showing nothing (no
-VM attached yet). That's why metacomputer runs the check below first.
-(Network.framework refuses a listener on a port another socket has bound, so the
-port can't be held on every address beforehand.)
+made. A change in how the server binds or takes connections that the guard
+doesn't see is stopped by these checks, and the run fails, saying why: for
+that moment a listener on another address could have existed, behind a
+password nobody has and showing nothing (no VM attached yet). That's why
+metacomputer runs the check below first. (Network.framework refuses a listener
+on a port another socket has bound, so the port can't be held on every address
+beforehand.)
 
-**Apple's server can end the run.** Seen here, each a trap in
-Virtualization.framework that ends the run's process, and the VM with it (as a
-power cut): a client whose SetEncodings leaves out the DesktopSize
-pseudo-encoding (-223; Screen Sharing's and Lume's own clients send it), and a
+**Why the front door.** Apple's server traps (ending the run's process, and the
+VM with it, as a power cut) in cases seen here when viewers reached it
+directly: a viewer whose SetEncodings leaves out DesktopSize (-223), and a
 connection that comes after another one went away before finishing its
-handshake. The second needs no password: any program on this Mac that can
-reach the port can stop the VM that way (a denial of service; nothing is
-reachable through it). Clients that finish their handshake, one at a time or
-several at once, and a refused password, leave it running.
+handshake, which needed no password (any program on this Mac, or a web page's
+request to 127.0.0.1, could stop the VM that way). Behind the front door
+neither reaches it. Tested live on a macOS VM: a connection opened and
+closed, an HTTP request (curl), a wrong password, a viewer sending raw-only
+encodings, a drop mid-handshake then a viewer, two viewers at once, a viewer
+killed mid-session then another, and another program connecting to Apple's
+server's own port; the VM ran through all of them, and its pixels still came.
 
-`mcomp-vm vnc-loopback-check` (not in the help) runs the server inside its
-guards with no VM, on a free port, with a throwaway password, checks that it
-greets a client on 127.0.0.1 and that this Mac's other IPv4 addresses don't
-reach it (refused, or dropped by a firewall), and stops it: metacomputer runs
-it before every start and, when it fails, runs the VM without a live view.
+**What still doesn't hold:** a viewer that can't handle a DesktopSize
+rectangle (which the server may now always send) can drop: the VM doesn't. A
+program on this Mac can keep the front door's eight places busy and keep
+viewers out for as long as it does (the live view, not the VM). Apple's server
+still has its traps; the front door and the filter keep everything that set
+them off away from it. VNC's authentication is weak and doesn't encrypt.
+
+`mcomp-vm vnc-loopback-check` (not in the help) starts the live view as a run
+does, with no VM, on a free port and a throwaway password; takes a viewer
+through the front door to Apple's server's ServerInit, has a wrong password
+turned away, checks that this Mac's other IPv4 addresses reach neither port
+(refused, or dropped by a firewall), and stops it: metacomputer runs it before
+every start and, when it fails, runs the VM without a live view.
 `./build.sh --test` runs it too.
 
 ## Install
@@ -310,7 +345,8 @@ The patches:
 - `0006-network-none-fails-closed.patch`: network "none"
   (`create --network none`, `set --network`, and `--isolated-install`).
 - `0007-loopback-live-view.patch`: `run --vnc loopback`, `--vnc-password-file`,
-  the loopback guard's source and the hidden `vnc-loopback-check`.
+  its front door, the loopback guard's source and the hidden
+  `vnc-loopback-check`.
 
 The binary is signed locally (ad hoc) with Lume's own virtualization
 entitlement, the way Lume's `install-local.sh` builds it; the loopback guard
