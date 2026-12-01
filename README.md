@@ -10,7 +10,9 @@ keep a VM apart from your Mac:
   choose, and a stored network mode, "none", that makes a run without
   `--network` fail instead of falling back to NAT;
 - two setup helps, paste and typing, for a macOS VM's first approvals in a
-  run with no VNC server.
+  run with no VNC server;
+- a live view of a VM's display on 127.0.0.1 only (`run --vnc loopback`),
+  for your other devices through a tunnel, with a password from a file.
 
 It's [metacomputer](https://github.com/metavert-io/metacomputer)'s build of
 Lume, made by Metavert, not by Cua, and not endorsed by them. The name Lume
@@ -191,6 +193,138 @@ owner:
 - don't leave it on in everyday runs, and don't give the socket to programs
   that run in or drive the VM.
 
+## The loopback live view
+
+```bash
+mcomp-vm run my-mac --display none --vnc loopback --vnc-port 5977 \
+  --vnc-password-file ~/.lume/my-mac/vnc-pass        # mode 0600; 6-64 printable characters, no spaces
+open vnc://127.0.0.1:5977                            # or: ssh -L 5977:127.0.0.1:5977 this-mac, from another device
+```
+
+`--vnc loopback` is `--vnc disabled` in every respect (no URL or password
+published, logged or written to the guest, no `lume-config` share, no SSH to
+the guest, Paste types into the window), plus one VNC server for the VM's
+display that listens on **127.0.0.1 only**, at `--vnc-port` (1024-65535),
+with the password read once, at the start, from `--vnc-password-file` (a file
+of yours only you can read: never the command line). It works headless
+(`--display none`) or beside the window (`--display native`); `--display vnc`,
+`--vnc-password` and a password file without `loopback` are refused. `lume
+serve` and its MCP tool refuse `loopback` (its password comes from a file).
+VNC's own authentication uses the password's first 8 characters and doesn't
+encrypt: keep the port on loopback and reach it through SSH or a tunnel you
+choose.
+
+**It uses a private Apple API.** No public API serves a VM's display; this is
+Virtualization.framework's own VNC server, `_VZVNCServer` (the class Lume's
+`--vnc enabled` uses). No viewer talks to it, though: the run's **front door**
+is the one listener on `127.0.0.1:PORT`. It does the VNC handshake and
+authentication itself (DES through CommonCrypto), and only for a viewer that
+gave the password and sent its ClientInit does it connect to Apple's server,
+do that whole handshake itself (with a password of the server's own, made for
+the run, that never leaves the process) through ServerInit, send the server a
+SetEncodings with DesktopSize, and then relay: the server's bytes as they are,
+the viewer's message by message, each whole, DesktopSize added to every
+SetEncodings, and any message type it doesn't know (RFB 3.8's and the common
+extensions' are known; a clipboard text's length is taken as unsigned, 1 MB at
+most, so the extended clipboard's negative lengths are refused too) ending
+that viewer's connection. It speaks RFB 3.3, 3.7 and 3.8 to viewers, takes
+eight at once and gives each 10 s to authenticate. A handshake with Apple's
+server that can't be finished (no answer in 60 s, a reply it doesn't take) is
+never closed halfway, since that's what traps the server on the next
+connection: that connection is kept open until the live view stops, and from
+then on every viewer is turned away (the VM runs on; the next run has a live
+view again).
+
+The front door's port is taken first (bound and listening), so Apple's
+server, started on a free port after it, can't be given that one.
+
+Apple's server has no bind address: started as Lume starts it, it listens on
+every interface. So the run starts it on a free port, inside its guards, before
+the VM starts (given the VM's object, as Lume gives it, with nothing to show
+yet), and starts the VM only once they hold. A VM with a saved state (`lume
+suspend`) runs as soon as it resumes, so its run does all of these checks first,
+with no VM, before the state is used (a run that can't serve the live view fails
+there, the state kept); once it has resumed, a live view that can't start then
+is logged, and the VM isn't stopped for it.
+
+1. **The private classes and methods** it calls are looked up first, with the
+   Objective-C runtime (a call to one that's gone would end the process).
+2. **The loopback guard**, `libmcomp-vnc-loopback.dylib` beside the binary
+   (built by `build.sh` from `libs/lume/mcomp/vnc-loopback-guard.c` and linked
+   so dyld loads it at launch), interposes Network.framework's
+   `nw_parameters_set_local_endpoint`, `nw_listener_create` and
+   `nw_listener_create_with_port`. Armed for the live view's whole life, from
+   its start until it stops, a listener's local address, unless it's a loopback
+   one, becomes 127.0.0.1 with the same port, so a listener the server makes
+   again later (after a network change, say) is held the same way; the first
+   call's wildcard addresses are rewritten only around the server's start
+   (parameters are set that way for outgoing connections too). The run checks
+   that the interposer takes effect (a wildcard address set and read back)
+   before it arms it.
+3. **The connection filter**: the same library interposes
+   `nw_listener_set_new_connection_handler` and wraps the handler of every
+   listener made while it was armed (kept, retained, until the live view stops:
+   32 at most, one more refused and the run failed). A connection reaches
+   Apple's server only
+   when it comes from 127.0.0.1 and from a source port the front door listed
+   for it just before connecting (each listed once, for 10 s); any other is
+   cancelled before the server's code sees it. So no other program on this Mac
+   can talk to Apple's server, and nothing can leave it a half-finished
+   handshake. The run checks the handler was wrapped, and that a connection
+   it didn't list is closed with nothing sent.
+4. **The listeners are read back** from the kernel (libproc): every one the
+   run holds on 127.0.0.1 or ::1, the front door's and the server's among
+   them, and none other new since the start began (one the filter might not
+   cover). Anything else stops everything and the run, before the VM starts.
+   While the live view lives, they're read back every 5 s: one off loopback
+   stops the live view (the VM runs on), saying so.
+
+While armed, the guard acts on every Network.framework listener of the
+process, not only Apple's server's: in a `--vnc loopback` run there is no other
+(Lume's own VNC server is off, `serve` refuses loopback and uses SwiftNIO, the
+vsock forwarder and the front door use plain sockets). Every call while it's
+disarmed, and every other Network.framework call, goes through unchanged.
+
+**If Apple changes them:** a missing class or method refuses before anything is
+made. A change in how the server binds or takes connections that the guard
+doesn't see is stopped by these checks, and the run fails, saying why: for
+that moment a listener on another address could have existed, behind a
+password nobody has and showing nothing (no VM attached yet). That's why
+metacomputer runs the check below first. (Network.framework refuses a listener
+on a port another socket has bound, so the port can't be held on every address
+beforehand.)
+
+**Why the front door.** Apple's server traps (ending the run's process, and the
+VM with it, as a power cut) in cases seen here when viewers reached it
+directly: a viewer whose SetEncodings leaves out DesktopSize (-223), and a
+connection that comes after another one went away before finishing its
+handshake, which needed no password (any program on this Mac, or a web page's
+request to 127.0.0.1, could stop the VM that way). Behind the front door
+neither reaches it. Tested live on a macOS VM: a connection opened and
+closed, an HTTP request (curl), a wrong password, a viewer sending raw-only
+encodings, a drop mid-handshake then a viewer, two viewers at once, a viewer
+killed mid-session then another, and another program connecting to Apple's
+server's own port; the VM ran through all of them, and its pixels still came.
+
+**What still doesn't hold:** a viewer that can't handle a DesktopSize
+rectangle (which the server may now always send) can drop: the VM doesn't. A
+program on this Mac can keep the front door's eight places busy and keep
+viewers out for as long as it does (the live view, not the VM). Apple's server
+still has its traps; the front door and the filter keep everything that set
+them off away from it. VNC's authentication is weak and doesn't encrypt.
+
+`mcomp-vm vnc-loopback-check` (not in the help) starts the live view as a run
+does, with no VM, on a free port and a throwaway password; has a wrong
+password turned away; checks that this Mac's other IPv4 addresses reach
+neither port (a connection made at all counts as reached; refused, or dropped
+by a firewall, doesn't); checks that a listener made after the start is held
+to 127.0.0.1 and filtered too; and last takes a viewer through the front door
+to Apple's server's ServerInit and exits with it still connected (with no VM,
+Apple's server crashes a while after a viewer leaves: seen within 90 s, never
+with one still there). metacomputer runs it before every start and, when it
+fails, runs the VM without a live view.
+`./build.sh --test` runs it too.
+
 ## Install
 
 Needs an Apple-silicon Mac, git, and Swift (Apple's Command Line Tools:
@@ -230,7 +364,7 @@ The patches:
 - `0001-run-host-sharing-flags.patch`: `--no-share-clipboard`,
   `--no-share-audio`, `--no-share-rosetta` and `--no-host-sharing`.
 - `0002-mcomp-vm-name-and-version.patch`: the name and version the binary
-  shows (`mcomp-vm` and `0.7.2-mcomp.3`), with no change to its storage,
+  shows (`mcomp-vm` and `0.7.2-mcomp.4`), with no change to its storage,
   settings, environment variables or API.
 - `0003-native-window-honours-sharing-flags.patch`: `--no-share-folders`,
   and the VM window following the sharing flags.
@@ -240,19 +374,26 @@ The patches:
   `--setup-typing-socket` and `type`.
 - `0006-network-none-fails-closed.patch`: network "none"
   (`create --network none`, `set --network`, and `--isolated-install`).
+- `0007-loopback-live-view.patch`: `run --vnc loopback`, `--vnc-password-file`,
+  its front door, the loopback guard's source and the hidden
+  `vnc-loopback-check`.
+- `0008-json-output-log-lines-to-stderr.patch`: `ls` and `get` with
+  `--format json` keep stdout for the JSON (log lines, such as a stale session
+  marker cleaned up, go to stderr).
 
 The binary is signed locally (ad hoc) with Lume's own virtualization
-entitlement, the way Lume's `install-local.sh` builds it.
+entitlement, the way Lume's `install-local.sh` builds it; the loopback guard
+library beside it is signed ad hoc too.
 
 ## Versions
 
 A version is the Lume version, then `-mcomp.` and mcomp-vm's revision:
-**0.7.2-mcomp.3** is Lume 0.7.2 with this repository's six patches, tagged
-`v0.7.2-mcomp.3`. The revision goes up with every release.
+**0.7.2-mcomp.4** is Lume 0.7.2 with this repository's eight patches, tagged
+`v0.7.2-mcomp.4`. The revision goes up with every release.
 
 `mcomp-vm --version` prints the version. `BUILD_INFO` in the install folder
 (`~/.local/share/mcomp-vm`) records it, with the Lume tag and commit and a
-checksum of each patch.
+checksum of each patch and of the loopback guard library.
 
 ## License
 

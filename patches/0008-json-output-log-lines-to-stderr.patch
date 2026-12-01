@@ -1,0 +1,181 @@
+From: Metavert LLC <jon@metavert.io>
+Subject: [PATCH] ls and get --format json: log lines go to stderr
+
+Lume writes info lines to stdout. `ls` and `get` clean up a stale
+session marker as they read it (a run that ended without clearing it,
+such as one that crashed) and say so at info level, so the first
+`ls --format json` after such a run printed
+
+  [timestamp] INFO: Cleaned up stale VNC-disabled session marker name=...
+
+in front of its JSON, and a program reading the JSON failed once.
+
+With --format json, both commands now reserve stdout for the JSON
+(Console.reserveStdout(for:), as `lume serve --mcp` reserves it for its
+protocol): every log line goes to stderr. Text output is unchanged.
+Logger now writes to Console.current, a task-local that is
+Console.shared unless a test gives its own; the tests run `ls` and
+`get` on a location with a stale marker and check the line went to
+stderr and nothing else to stdout.
+---
+ libs/lume/src/Commands/Get.swift      |  1 +
+ libs/lume/src/Commands/List.swift     |  1 +
+ libs/lume/src/Utils/Console.swift     | 11 ++++
+ libs/lume/src/Utils/Logger.swift      |  2 +-
+ libs/lume/tests/JSONStdoutTests.swift | 82 +++++++++++++++++++++++++++
+ 5 files changed, 96 insertions(+), 1 deletion(-)
+ create mode 100644 libs/lume/tests/JSONStdoutTests.swift
+
+diff --git a/libs/lume/src/Commands/Get.swift b/libs/lume/src/Commands/Get.swift
+index 13638a2..997ea3c 100644
+--- a/libs/lume/src/Commands/Get.swift
++++ b/libs/lume/src/Commands/Get.swift
+@@ -20,6 +20,7 @@ struct Get: AsyncParsableCommand {
+ 
+     @MainActor
+     func run() async throws {
++        Console.current.reserveStdout(for: format)
+         let vmController = LumeController()
+         let vmDetails = try vmController.getDetails(name: name, storage: storage)
+         try VMDetailsPrinter.printStatus([vmDetails], format: self.format)
+diff --git a/libs/lume/src/Commands/List.swift b/libs/lume/src/Commands/List.swift
+index 89a6dc6..120c441 100644
+--- a/libs/lume/src/Commands/List.swift
++++ b/libs/lume/src/Commands/List.swift
+@@ -18,6 +18,7 @@ struct List: AsyncParsableCommand {
+     
+     @MainActor
+     func run() async throws {
++        Console.current.reserveStdout(for: format)
+         let manager = LumeController()
+         let vms = try manager.list(storage: self.storage)
+         if vms.isEmpty && self.format == .text {
+diff --git a/libs/lume/src/Utils/Console.swift b/libs/lume/src/Utils/Console.swift
+index df18ec6..cb9d2ba 100644
+--- a/libs/lume/src/Utils/Console.swift
++++ b/libs/lume/src/Utils/Console.swift
+@@ -69,6 +69,10 @@ final class Console: @unchecked Sendable {
+ 
+     static let shared = Console()
+ 
++    /// The console log lines go to: `shared`, unless a test gives its own
++    /// (`Console.$current.withValue`).
++    @TaskLocal static var current: Console = .shared
++
+     /// How often a piped region logs its last line.
+     static let defaultPipedInterval: TimeInterval = 10
+ 
+@@ -111,6 +115,13 @@ final class Console: @unchecked Sendable {
+ 
+     // MARK: Log lines
+ 
++    /// `--format json`: stdout carries the JSON alone, so every later line
++    /// goes to stderr (a stale marker cleaned up during `ls`, say, would
++    /// otherwise land in front of the JSON). Other formats change nothing.
++    func reserveStdout(for format: FormatOption) {
++        if format == .json { reserveStdout() }
++    }
++
+     /// Sends every later line to stderr, for a process whose stdout is a protocol.
+     func reserveStdout() {
+         lock.withLock {
+diff --git a/libs/lume/src/Utils/Logger.swift b/libs/lume/src/Utils/Logger.swift
+index c5935c7..a24013b 100644
+--- a/libs/lume/src/Utils/Logger.swift
++++ b/libs/lume/src/Utils/Logger.swift
+@@ -64,6 +64,6 @@ struct Logger {
+ 
+     private static func log(_ level: Level, _ message: String, _ metadata: Metadata) {
+         guard level >= minLevel else { return }
+-        Console.shared.log(level, message, metadata: metadata)
++        Console.current.log(level, message, metadata: metadata)
+     }
+ }
+diff --git a/libs/lume/tests/JSONStdoutTests.swift b/libs/lume/tests/JSONStdoutTests.swift
+new file mode 100644
+index 0000000..03e7336
+--- /dev/null
++++ b/libs/lume/tests/JSONStdoutTests.swift
+@@ -0,0 +1,82 @@
++import Foundation
++import Testing
++
++@testable import lume
++
++/// What a console was asked to write, stream by stream.
++private final class Captured: @unchecked Sendable {
++    private let lock = NSLock()
++    private var raw: [(Console.Stream, String)] = []
++    func add(_ stream: Console.Stream, _ text: String) { lock.withLock { raw.append((stream, text)) } }
++    var out: String { lock.withLock { raw.filter { $0.0 == .out }.map(\.1).joined() } }
++    var err: String { lock.withLock { raw.filter { $0.0 == .err }.map(\.1).joined() } }
++}
++
++private func pipedConsole(_ captured: Captured) -> Console {
++    Console(
++        stdoutIsTerminal: false, stderrIsTerminal: false, color: false, width: { nil }, height: { nil },
++        now: { Date(timeIntervalSince1970: 1_800_000_000) }, minLevel: { .info },
++        write: { captured.add($0, $1) })
++}
++
++/// A storage location holding one VM whose VNC-disabled session marker is stale: the run that wrote it is gone
++/// (a pid no process has), as after a run that ended without clearing it.
++private func locationWithStaleMarker(_ name: String) throws -> URL {
++    let storage = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++    let vmDir = VMDirectory(Path(storage.path).directory(name))
++    try FileManager.default.createDirectory(at: vmDir.dir.url, withIntermediateDirectories: true)
++    try Data(repeating: 0, count: 1024).write(to: vmDir.diskPath.url)
++    try Data(repeating: 0, count: 1024).write(to: vmDir.nvramPath.url)
++    try vmDir.saveConfig(VMConfig(os: "macOS", cpuCount: 1, memorySize: 1024, diskSize: 1024, display: "1024x768"))
++    try vmDir.saveSession(VNCSession.vncDisabled(pid: 999_999, startedAt: Date().timeIntervalSince1970))
++    return storage
++}
++
++@Suite("--format json: stdout is the JSON alone", .serialized)
++struct JSONStdoutTests {
++    @MainActor
++    @Test("ls --format json: a stale marker's log line goes to stderr; as text it stays where it was")
++    func listJSON() async throws {
++        let storage = try locationWithStaleMarker("json-stale")
++        defer { try? FileManager.default.removeItem(at: storage) }
++        let json = Captured()
++        try await Console.$current.withValue(pipedConsole(json)) {
++            try await List.parse(["--format", "json", "--storage", storage.path]).run()
++        }
++        #expect(json.err.contains("Cleaned up stale VNC-disabled session marker name=json-stale"))
++        #expect(json.out.isEmpty)
++
++        let storage2 = try locationWithStaleMarker("text-stale")
++        defer { try? FileManager.default.removeItem(at: storage2) }
++        let text = Captured()
++        try await Console.$current.withValue(pipedConsole(text)) {
++            try await List.parse(["--storage", storage2.path]).run()
++        }
++        #expect(text.out.contains("Cleaned up stale VNC-disabled session marker name=text-stale"))
++    }
++
++    @MainActor
++    @Test("get --format json: the same")
++    func getJSON() async throws {
++        let storage = try locationWithStaleMarker("get-stale")
++        defer { try? FileManager.default.removeItem(at: storage) }
++        let json = Captured()
++        try await Console.$current.withValue(pipedConsole(json)) {
++            try await Get.parse(["get-stale", "--format", "json", "--storage", storage.path]).run()
++        }
++        #expect(json.err.contains("Cleaned up stale VNC-disabled session marker name=get-stale"))
++        #expect(json.out.isEmpty)
++    }
++
++    @Test("only json reserves stdout")
++    func onlyJSON() {
++        let captured = Captured()
++        let console = pipedConsole(captured)
++        console.reserveStdout(for: .text)
++        console.log(.info, "a")
++        #expect(captured.out.contains("INFO: a") && captured.err.isEmpty)
++        console.reserveStdout(for: .json)
++        console.log(.info, "b")
++        #expect(captured.err.contains("INFO: b") && !captured.out.contains("b"))
++    }
++}
