@@ -55,6 +55,11 @@ release plus patches:
     hidden `vnc-loopback-check` runs it with no VM, a viewer through to
     ServerInit. The guard's C source is `libs/lume/mcomp/vnc-loopback-guard.c`
     (outside SwiftPM's targets: `build.sh` builds it).
+  - `0008`: `ls` and `get` with `--format json` reserve stdout for the JSON
+    (`Console.reserveStdout(for:)`): log lines go to stderr. Lume writes info
+    lines to stdout, and a stale session marker cleaned up during `ls` used
+    to land in front of the JSON. `Logger` writes to `Console.current`, a
+    task-local tests can replace.
 - Everything else stays Lume's, and users depend on it: the `~/.lume` VM
   storage, the settings file (`~/.config/lume/config.yaml`), the `LUME_*`
   environment variables, the `lume serve` API, `Lume.Version.current` (the

@@ -347,6 +347,9 @@ The patches:
 - `0007-loopback-live-view.patch`: `run --vnc loopback`, `--vnc-password-file`,
   its front door, the loopback guard's source and the hidden
   `vnc-loopback-check`.
+- `0008-json-output-log-lines-to-stderr.patch`: `ls` and `get` with
+  `--format json` keep stdout for the JSON (log lines, such as a stale session
+  marker cleaned up, go to stderr).
 
 The binary is signed locally (ad hoc) with Lume's own virtualization
 entitlement, the way Lume's `install-local.sh` builds it; the loopback guard
@@ -355,7 +358,7 @@ library beside it is signed ad hoc too.
 ## Versions
 
 A version is the Lume version, then `-mcomp.` and mcomp-vm's revision:
-**0.7.2-mcomp.4** is Lume 0.7.2 with this repository's seven patches, tagged
+**0.7.2-mcomp.4** is Lume 0.7.2 with this repository's eight patches, tagged
 `v0.7.2-mcomp.4`. The revision goes up with every release.
 
 `mcomp-vm --version` prints the version. `BUILD_INFO` in the install folder
